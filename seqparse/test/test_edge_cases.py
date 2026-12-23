@@ -302,3 +302,80 @@ class TestAggregateStats(unittest.TestCase):
         self.assertIsNone(seq.size)
         seq.add(9)
         self.assertEqual(seq.size, 7)
+
+
+class TestMissingText(unittest.TestCase):
+    """FrameSequence._missing_text() is str(invert()), without the frames."""
+
+    def assertMatchesInvert(self, fseq, expected=None):
+        """The text is the same as invert()'s, and as the expected text."""
+        text = fseq._missing_text()
+        self.assertEqual(text, str(fseq.invert()))
+        if expected is not None:
+            self.assertEqual(text, expected)
+
+    def test_random_sequences_match_invert(self):
+        """Seeded differential test: dense and sparse, with negatives."""
+        rng = random.Random(5)
+        mismatches = []
+        for _ in range(3000):
+            span = rng.choice((12, 30, 100))
+            if rng.random() < 0.3:  # some with negative frames
+                low = rng.randint(-50, 50)
+            else:
+                low = rng.randint(0, 50)
+            density = rng.choice((0.9, 0.5, 0.1))  # dense ... sparse
+            pad = rng.randint(1, 4)
+            frames = [
+                f for f in range(low, low + span) if rng.random() < density
+            ]
+            fseq = sequences.FrameSequence(frames, pad=pad)
+            text = fseq._missing_text()
+            expected = str(fseq.invert())
+            if text != expected:
+                mismatches.append((frames, pad, text, expected))
+        self.assertEqual(mismatches[:5], [])
+
+    def test_empty_sequence(self):
+        """No frames, no gaps."""
+        self.assertMatchesInvert(sequences.FrameSequence(), "")
+
+    def test_single_frame(self):
+        """One frame has nothing between it and anything."""
+        self.assertMatchesInvert(sequences.FrameSequence([5], pad=4), "")
+
+    def test_no_gaps(self):
+        """A run of consecutive frames has nothing missing."""
+        self.assertMatchesInvert(sequences.FrameSequence([1, 2, 3, 4]), "")
+
+    def test_steps_and_gaps(self):
+        """Regular steps in the missing frames are kept as a step."""
+        self.assertMatchesInvert(sequences.FrameSequence([1, 3, 5, 7]), "2-6x2")
+        self.assertMatchesInvert(
+            sequences.FrameSequence([1, 11, 21, 31]), "2-10,12-20,22-30"
+        )
+
+    def test_negative_frames(self):
+        """Negative frames with padding."""
+        self.assertMatchesInvert(
+            sequences.FrameSequence([-3, -1, 2], pad=2), "-2,00,01"
+        )
+
+    def test_around_2_to_the_63(self):
+        """Frames just beyond the 64-bit store, with small gaps."""
+        low = 2**63 - 2
+        self.assertMatchesInvert(
+            sequences.FrameSequence([low, low + 3], pad=1),
+            "9223372036854775807,9223372036854775808",
+        )
+
+    def test_around_2_to_the_70(self):
+        """Frames far beyond the 64-bit store, with a small gap."""
+        self.assertMatchesInvert(
+            sequences.FrameSequence([BIG, BIG + 2], pad=1), str(BIG + 1)
+        )
+
+    def test_huge_gap_is_not_enumerated(self):
+        """Almost a trillion missing frames: only the text is built."""
+        fseq = sequences.FrameSequence([1, 10**12], pad=1)
+        self.assertEqual(fseq._missing_text(), "2-999999999999")

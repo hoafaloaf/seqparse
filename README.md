@@ -123,6 +123,9 @@ options:
   -v, --version         Print the version and exit.
 ```
 
+A path that cannot be read is reported on standard error; the other paths are
+still listed, and `seqls` exits with status 1.
+
 Most of the functionality is self-explanatory, but the `-m/--missing`
 option is probably the most useful to users generating large sequences
 of frames on multiple servers.

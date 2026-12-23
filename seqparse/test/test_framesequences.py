@@ -1,5 +1,6 @@
 """Test the FrameSequence class."""
 
+import operator
 import os
 import unittest
 
@@ -312,3 +313,232 @@ class TestFrameSequences(unittest.TestCase):
         )
 
         self.assertNotEqual(seq1, fseq1)
+
+
+###############################################################################
+# class: TestFrameSequenceSetOperators
+
+
+def _padded(frames):
+    """The pad 4 strings for frame numbers, as iterating a sequence gives."""
+    return [f"{number:04d}" for number in frames]
+
+
+class TestFrameSequenceSetOperators(unittest.TestCase):
+    """Set operators, clear() and pop() on a FrameSequence of pad 4."""
+
+    def make(self, frames=(1, 2, 3, 4)):
+        """A pad 4 FrameSequence holding the frames."""
+        return sequences.FrameSequence(list(frames), pad=4)
+
+    def assertResult(self, result, frames):
+        """result is a pad 4 FrameSequence holding exactly the frames."""
+        self.assertIs(type(result), sequences.FrameSequence)
+        self.assertEqual(result.pad, 4)
+        self.assertEqual(list(result), _padded(frames))
+
+    def test_binary_operators_with_each_kind_of_operand(self):
+        """Each binary operator takes frames from any kind of operand."""
+        operands = [
+            ("sequence", sequences.FrameSequence([3, 4, 5], pad=4)),
+            ("ints", {3, 4, 5}),
+            ("padded strings", {"0003", "0004", "0005"}),
+        ]
+        cases = [
+            (operator.or_, [1, 2, 3, 4, 5]),
+            (operator.and_, [3, 4]),
+            (operator.sub, [1, 2]),
+            (operator.xor, [1, 2, 5]),
+        ]
+        for label, other in operands:
+            before = list(other)
+            for op, frames in cases:
+                with self.subTest(operand=label, op=op.__name__):
+                    seq = self.make()
+                    self.assertResult(op(seq, other), frames)
+                    self.assertEqual(list(seq), _padded([1, 2, 3, 4]))
+            self.assertEqual(list(other), before)
+
+    def test_reflected_operators_with_sets(self):
+        """A set on the left gives the frames of the mirrored call."""
+        cases = [
+            (operator.or_, {1, 2}, [1, 2, 3, 4]),
+            (operator.and_, {1, 9}, [1]),
+            (operator.sub, {1, 9}, [9]),
+            (operator.xor, {1, 9}, [2, 3, 4, 9]),
+            (operator.sub, {"0001", "0009"}, [9]),
+            (operator.or_, {"0001", "0009"}, [1, 2, 3, 4, 9]),
+        ]
+        for op, other, frames in cases:
+            with self.subTest(op=op.__name__, other=other):
+                seq = self.make()
+                self.assertResult(op(other, seq), frames)
+                self.assertEqual(list(seq), _padded([1, 2, 3, 4]))
+
+    def test_in_place_operators_change_the_same_object(self):
+        """&=, |=, -=, ^= change the sequence itself and return it."""
+        cases = [
+            (operator.iand, [3, 4, 5], [3, 4]),
+            (operator.ior, [5], [1, 2, 3, 4, 5]),
+            (operator.isub, [1], [2, 3, 4]),
+            (operator.ixor, [4, 5], [1, 2, 3, 5]),
+        ]
+        for op, numbers, frames in cases:
+            operands = [
+                ("ints", set(numbers)),
+                ("padded strings", {f"{number:04d}" for number in numbers}),
+                ("sequence", sequences.FrameSequence(numbers, pad=4)),
+            ]
+            for label, other in operands:
+                with self.subTest(op=op.__name__, operand=label):
+                    seq = self.make()
+                    result = op(seq, other)
+                    self.assertIs(result, seq)
+                    self.assertResult(seq, frames)
+
+    def test_self_operand_in_place(self):
+        """seq ^= seq and seq -= seq both leave an empty sequence."""
+        seq = self.make()
+        same = seq
+        seq ^= seq
+        self.assertIs(seq, same)
+        self.assertResult(seq, [])
+
+        seq = self.make()
+        same = seq
+        seq -= seq
+        self.assertIs(seq, same)
+        self.assertResult(seq, [])
+
+    def test_in_place_union_accepts_a_range_in_a_set(self):
+        """|= takes a frame range given as a string inside a set."""
+        seq = self.make([5])
+        seq |= {"0001-0003"}
+        self.assertResult(seq, [1, 2, 3, 5])
+
+    def test_wrong_width_strings_are_ignored_by_and_and_minus(self):
+        """A pad 4 sequence skips "01" in & and -, without an error."""
+        seq = self.make()
+        self.assertResult(seq & {"01", "0003"}, [3])
+        self.assertResult(seq - {"01", "0003"}, [1, 2, 4])
+        self.assertResult(seq - {"01"}, [1, 2, 3, 4])
+        self.assertResult(seq & {"01"}, [])
+
+    def test_wrong_width_strings_raise_for_union(self):
+        """A pad 4 sequence refuses "01" in | and |=, and is left as it was."""
+        seq = self.make()
+        with self.assertRaises(sequences.SeqparsePadError):
+            operator.or_(seq, {"01"})
+        with self.assertRaises(sequences.SeqparsePadError):
+            operator.ior(seq, {"01"})
+        self.assertResult(seq, [1, 2, 3, 4])
+
+    def test_wrong_width_strings_raise_for_reflected_minus(self):
+        """Its result holds the left side's frames, so they must be valid."""
+        with self.assertRaises(sequences.SeqparsePadError):
+            operator.sub({"01"}, self.make())
+
+    def test_sequences_with_different_pads(self):
+        """Frames match unless they are zero-padded to another width."""
+        wide = sequences.FrameSequence([1, 1000, 1001], pad=4)
+        narrow = sequences.FrameSequence([1, 1000], pad=2)
+        self.assertResult(wide & narrow, [1000])
+        self.assertResult(wide - narrow, [1, 1001])
+        self.assertResult(
+            wide | sequences.FrameSequence([1002], pad=2),
+            [1, 1000, 1001, 1002],
+        )
+        with self.assertRaises(sequences.SeqparsePadError):
+            operator.or_(wide, narrow)
+
+    def test_non_collection_operands_raise_type_error(self):
+        """An int or a bare string is not a set operand, on either side."""
+        seq = self.make()
+        binary = [operator.or_, operator.and_, operator.sub, operator.xor]
+        inplace = [operator.ior, operator.iand, operator.isub, operator.ixor]
+        for other in (5, "0001"):
+            for op in binary + inplace:
+                with (
+                    self.subTest(op=op.__name__, other=other),
+                    self.assertRaises(TypeError),
+                ):
+                    op(seq, other)
+            for op in binary:
+                with (
+                    self.subTest(reflected=op.__name__, other=other),
+                    self.assertRaises(TypeError),
+                ):
+                    op(other, seq)
+        self.assertResult(seq, [1, 2, 3, 4])
+
+    def test_negative_frames_work_in_operators(self):
+        """Negative frame numbers are ordinary frames for the operators."""
+        seq = self.make([-2, -1, 1])
+        self.assertIn(-1, seq)
+        self.assertResult(seq | {-5}, [-5, -2, -1, 1])
+        self.assertResult(seq & {-1, 5}, [-1])
+        self.assertResult(seq - {-2}, [-1, 1])
+        self.assertResult({-1, 2} ^ seq, [-2, 1, 2])
+
+    def test_frame_of_two_to_the_70_works(self):
+        """A frame too big for the 64-bit store is kept like any other."""
+        big = 2**70
+        seq = self.make([1, 2])
+        seq.add(big)
+        self.assertIn(big, seq)
+        self.assertResult(seq & {big, 5}, [big])
+        self.assertResult(seq - {big}, [1, 2])
+        self.assertResult(seq | {3}, [1, 2, 3, big])
+        self.assertResult(seq ^ sequences.FrameSequence([big], pad=4), [1, 2])
+
+    def test_clear_empties_and_adding_works_afterwards(self):
+        """clear() removes every frame, queued ones included."""
+        seq = self.make([1, 2, 3])
+        seq.add(9)
+        seq.add(2)
+        seq.clear()
+        self.assertEqual(len(seq), 0)
+        self.assertEqual(str(seq), "")
+        self.assertEqual(list(seq), [])
+
+        seq.add(7)
+        seq |= {"0005"}
+        self.assertResult(seq, [5, 7])
+
+    def test_clear_never_discards_one_frame_at_a_time(self):
+        """clear() drops the store in one step: discard() is not called."""
+
+        class CountingDiscards(sequences.FrameSequence):
+            """A FrameSequence that counts its discard() calls."""
+
+            discards = 0
+
+            def discard(self, value):
+                """Count the call, then discard as usual."""
+                self.discards += 1
+                super().discard(value)
+
+        seq = CountingDiscards(list(range(1, 1001)), pad=4)
+        seq.clear()
+        self.assertEqual(seq.discards, 0)
+        self.assertEqual(len(seq), 0)
+        seq.add(3)
+        self.assertEqual(list(seq), ["0003"])
+
+    def test_pop_returns_the_first_frame_as_padded_string(self):
+        """pop() removes the lowest frame and returns it padded."""
+        seq = self.make([3, 1, 2])
+        self.assertEqual(seq.pop(), "0001")
+        self.assertEqual(list(seq), ["0002", "0003"])
+        self.assertEqual(seq.pop(), "0002")
+        self.assertEqual(list(seq), ["0003"])
+
+    def test_pop_on_an_empty_sequence_raises_key_error(self):
+        """pop() with no frames left raises KeyError."""
+        with self.assertRaises(KeyError):
+            self.make([]).pop()
+
+        seq = self.make([1])
+        seq.pop()
+        with self.assertRaises(KeyError):
+            seq.pop()

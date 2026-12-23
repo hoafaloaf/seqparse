@@ -19,6 +19,9 @@ __all__ = ("Location", "ScanOptions", "Seqparse")
 
 PathLike = str | os.PathLike[str]
 
+# Frame numbers found in one directory, and the disk stats of some of them.
+_Frames = tuple[list[int], dict[int, os.stat_result]]
+
 
 class Location(TypedDict):
     """Everything tracked in one directory."""
@@ -170,6 +173,11 @@ class Seqparse(regex.SeqparseRegexMixin):
         test_dir/TEST_DIR.0005-0009.tif
     """
 
+    # Whether the "stat" option includes singletons (seqls turns this off when
+    # it does not list them). A class attribute, so that parsers pickled
+    # before it existed have it too.
+    _stat_singletons = True
+
     def __init__(self) -> None:
         """Initialise the instance."""
         super().__init__()
@@ -243,6 +251,7 @@ class Seqparse(regex.SeqparseRegexMixin):
             None
         """
         dir_name, base_name = _split(path)
+        stat = self.scan_options["stat"]
 
         # A file found on disk is a single frame; a frame *sequence* in its
         # name (eg "foo.1-3.exr") is just part of a singleton's name. Strings
@@ -250,6 +259,19 @@ class Seqparse(regex.SeqparseRegexMixin):
         match = (self._file_expr if on_disk else self._fseq_expr).match(
             base_name
         )
+
+        # Disk stats only make sense for a single file (frame). Read them
+        # before adding anything: a scanned file may be gone already.
+        info = None
+        if stat and (
+            match.group(2).isdigit() if match else self._stat_singletons
+        ):
+            try:
+                info = _stat(path, entry)
+            except FileNotFoundError:
+                if entry is None:
+                    raise
+                return
 
         if match:
             seq_name, frames, ext_name = match.groups()
@@ -275,9 +297,8 @@ class Seqparse(regex.SeqparseRegexMixin):
             ext = sequence[ext_name]
             ext[pad].add(frames)
 
-            # Disk stats only make sense for a single file (frame).
-            if self.scan_options["stat"] and frames.isdigit():
-                ext[pad].cache_stat(int(frames), _stat(path, entry))
+            if info is not None:
+                ext[pad].cache_stat(int(frames), info)
 
         else:
             loc = self.locations[dir_name]
@@ -289,8 +310,8 @@ class Seqparse(regex.SeqparseRegexMixin):
                 singletons.path = dir_name
 
             singletons.add(base_name)
-            if self.scan_options["stat"]:
-                singletons.cache_stat(base_name, _stat(path, entry))
+            if info is not None:
+                singletons.cache_stat(base_name, info)
 
     @overload
     def output(
@@ -404,13 +425,97 @@ class Seqparse(regex.SeqparseRegexMixin):
         Args:
             file_entries (iterable): Iterable (list-like object or generator)
                 of scandir-style DirEntry instances for files discovered on
-                disk.
+                disk, all in the same directory.
 
         Returns:
             None
         """
-        for file_entry in file_entries:
-            self.add_file(file_entry)
+        entries = list(file_entries)
+        if not entries:
+            return
+        if self._customized():
+            for entry in entries:
+                self.add_file(entry)
+            return
+
+        # Same result as add_file for each entry, but the parser's containers
+        # are only looked up once per sequence instead of once per file.
+        dir_name = _split(entries[0].path)[0]
+        match = self._file_expr.match
+        stat = self.scan_options["stat"]
+        stat_singletons = stat and self._stat_singletons
+        found: dict[tuple[str, str, int], _Frames] = {}
+        names: dict[str, os.stat_result | None] = {}
+        try:
+            for entry in entries:
+                name = entry.name
+                bits = match(name)
+                info = None
+                if stat if bits else stat_singletons:
+                    try:
+                        info = _stat(entry.path, entry)
+                    except FileNotFoundError:
+                        continue  # removed since the directory was listed
+                if bits:
+                    seq_name, frame, ext = bits.groups()
+                    key = (seq_name or "", ext, len(frame))
+                    group = found.get(key)
+                    if group is None:
+                        group = found[key] = ([], {})
+                    number = int(frame)
+                    group[0].append(number)
+                    if info is not None:
+                        group[1][number] = info
+                else:
+                    names[name] = info
+        finally:
+            # A failing stat must not lose the files that came before it.
+            self._add_found(dir_name, found, names)
+
+    def _customized(self) -> bool:
+        """Whether a subclass or instance changes how files are added."""
+        return any(
+            name in self.__dict__
+            or getattr(type(self), name) is not getattr(Seqparse, name)
+            for name in ("add_file", "_add_path", "_scandir_walk")
+        )
+
+    def _add_found(
+        self,
+        dir_name: str,
+        found: dict[tuple[str, str, int], _Frames],
+        names: dict[str, os.stat_result | None],
+    ) -> None:
+        """
+        Add the files of one directory.
+
+        Args:
+            dir_name (str): The directory.
+            found (dict): Frames and their disk stats (if any), indexed by
+                base name, extension and pad.
+            names (dict): Disk stats (or None) of the singletons, indexed by
+                file name.
+        """
+        loc = self.locations[dir_name]
+        for (seq_name, ext, pad), (numbers, stats) in found.items():
+            sequence = loc["seqs"][seq_name]
+            if not sequence:
+                sequence.name = seq_name
+                sequence.path = dir_name
+            file_seq = sequence[ext][pad]
+            file_seq.add(numbers)
+            for number, info in stats.items():
+                file_seq.cache_stat(number, info)
+
+        if not names:
+            return
+        singletons = loc["files"]
+        if not singletons:
+            singletons.path = dir_name
+        singletons.update(names)
+        for name, name_info in names.items():
+            if name_info is not None:
+                singletons.cache_stat(name, name_info)
 
     @overload
     def _get_data(

@@ -45,6 +45,15 @@ Performance:
   state.
 * Directory scans are faster (inode-based symlink-loop detection, uncopied stat
   results).
+* Scanned files are added one directory at a time, which makes `seqls` up to
+  30% faster on large trees.
+* `seqls --missing` and `--json` no longer create every missing frame, which
+  took gigabytes when frame numbers are far apart (eg timestamps).
+  `Seqparse.output(missing=True)` and `invert()` still do.
+* `seqls` no longer reads disk stats it does not show: of the existing files
+  with `-m -l`, and of singletons with `-S -l` or `--empty`.
+* `clear()` on a sequence takes linear rather than quadratic time (10 seconds
+  for 20,000 frames), and `pop()` no longer copies every frame.
 * Instances use `__slots__`; weak references, custom attributes and pickles
   made by 1.0.x still work.
 
@@ -70,6 +79,21 @@ Bug fixes:
   points somewhere unreadable; the entry is skipped.
 * *Bugfix:* `FileSequence.size`, `mtime` and `ctime` now follow stats cached
   after the sequence was first formatted (they stayed `None` or stale).
+* *Bugfix:* The set operators (`|`, `&`, `-`, `^` and their in-place forms)
+  work on frame and file sequences. They raised, returned an empty sequence
+  with a nonsense name, or (`&=` on a `FileSequence`) silently kept the wrong
+  frames. Results keep the pad, name, extension and cached disk stats;
+  combining different file sequences with `|` or `^` raises `ValueError`.
+  As with `set`, `-=` now ignores items that cannot be in the sequence, and a
+  bare string on the right (`seq |= "5"`) raises `TypeError`. The in-place
+  operators and `clear()` change the frames directly, so a subclass's `add()`
+  and `discard()` are no longer called for each one.
+* *Bugfix:* `seqls -l` and `--empty` no longer crash when a file is removed
+  during the scan; it is left out.
+* *Bugfix:* `seqls` reports a path it cannot read in one line, lists the other
+  paths and exits with status 1, and no longer prints a traceback when its
+  output is closed early (eg `seqls | head`).
+* *Bugfix:* Negative frame numbers are found by `in` on a `FileSequence`.
 * *Bugfix:* `1.5 in FrameSequence(...)` and `in FrameChunk(...)` are now
   `False` (1.5 was truncated to frame 1), and `float("nan")` and
   `float("inf")` are `False` too instead of raising; `discard()` of them is

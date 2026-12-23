@@ -1,5 +1,6 @@
 """Test the FrameSequence class."""
 
+import operator
 import os
 import unittest
 from unittest import mock
@@ -489,3 +490,273 @@ class TestStandardSetMethods(unittest.TestCase):
         seq = sequences.FileSequence(name="plate", ext="exr", frames=[], pad=4)
         seq.cache_stat(5, _stat_of_size(0))
         self.assertFalse(seq.empty_files())
+
+
+###############################################################################
+# class: TestFileSequenceSetOperators
+
+
+def _posix(path):
+    """A path with native separators written with "/", for comparisons."""
+    return path.replace(os.sep, "/")
+
+
+def _padded(frames):
+    """The pad 4 strings for frame numbers, as iterating a sequence gives."""
+    return [f"{number:04d}" for number in frames]
+
+
+def _sizes(seq):
+    """The cached file size of each frame that has a stat, by frame."""
+    return {number: info.st_size for number, info in seq.stat().items()}
+
+
+class TestFileSequenceSetOperators(unittest.TestCase):
+    """Set operators, clear(), pop() and cached stats on a FileSequence."""
+
+    _name = "/a/b"
+
+    def make(self, frames=(1, 2, 3)):
+        """A pad 4 ".x" sequence of /a/b files for the frames."""
+        return sequences.FileSequence(
+            name=self._name, ext="x", frames=list(frames), pad=4
+        )
+
+    def cache(self, seq, sizes):
+        """Cache a stat for each frame, with the given file size."""
+        for number, size in sizes.items():
+            seq.cache_stat(number, _stat_of_size(size, mtime=number))
+
+    def assertResult(self, result, frames):
+        """result is a FileSequence of the same files, with exactly frames."""
+        self.assertIs(type(result), sequences.FileSequence)
+        self.assertEqual((result.name, result.ext, result.pad), ("b", "x", 4))
+        self.assertEqual(_posix(result.path), "/a")
+        self.assertEqual(list(result.frames), _padded(frames))
+
+    def test_operators_with_a_file_sequence_of_the_same_files(self):
+        """Result keeps the path, name, ext and pad of the left side."""
+        other = self.make([2, 3, 4])
+        cases = [
+            (operator.or_, [1, 2, 3, 4]),
+            (operator.and_, [2, 3]),
+            (operator.sub, [1]),
+            (operator.xor, [1, 4]),
+        ]
+        for op, frames in cases:
+            with self.subTest(op=op.__name__):
+                seq = self.make()
+                self.assertResult(op(seq, other), frames)
+                self.assertEqual(list(seq.frames), _padded([1, 2, 3]))
+                self.assertEqual(list(other.frames), _padded([2, 3, 4]))
+
+    def test_operators_with_a_set_of_its_own_file_names(self):
+        """A set of the sequence's own file names works on either side."""
+        names = set(self.make([2, 3, 4]))
+        forward = [
+            (operator.or_, [1, 2, 3, 4]),
+            (operator.and_, [2, 3]),
+            (operator.sub, [1]),
+            (operator.xor, [1, 4]),
+        ]
+        reverse = [
+            (operator.or_, [1, 2, 3, 4]),
+            (operator.and_, [2, 3]),
+            (operator.sub, [4]),
+            (operator.xor, [1, 4]),
+        ]
+        for op, frames in forward:
+            with self.subTest(side="sequence first", op=op.__name__):
+                self.assertResult(op(self.make(), names), frames)
+        for op, frames in reverse:
+            with self.subTest(side="names first", op=op.__name__):
+                self.assertResult(op(names, self.make()), frames)
+
+    def test_operators_with_ints(self):
+        """Ints are frames on either side of the operators."""
+        seq = self.make()
+        self.assertResult(seq | {4}, [1, 2, 3, 4])
+        self.assertResult(seq & {2, 9}, [2])
+        self.assertResult(seq - {1}, [2, 3])
+        self.assertResult(seq ^ {3, 4}, [1, 2, 4])
+        self.assertResult({4, 9} - seq, [4, 9])
+        self.assertResult({1, 9} & seq, [1])
+
+    def test_other_name_or_ext_gives_no_common_frames(self):
+        """& finds nothing, - keeps every frame, | and ^ refuse."""
+        seq = self.make()
+        other_name = sequences.FileSequence(
+            name="/a/c", ext="x", frames=[1, 2, 3], pad=4
+        )
+        other_ext = sequences.FileSequence(
+            name="/a/b", ext="y", frames=[1, 2, 3], pad=4
+        )
+        for other in (other_name, other_ext):
+            with self.subTest(name=other.name, ext=other.ext):
+                self.assertEqual(len(seq & other), 0)
+                self.assertResult(seq - other, [1, 2, 3])
+                with self.assertRaises(ValueError):
+                    operator.or_(seq, other)
+                with self.assertRaises(ValueError):
+                    operator.xor(seq, other)
+                with self.assertRaises(ValueError):
+                    operator.ior(seq, other)
+                with self.assertRaises(ValueError):
+                    operator.ixor(seq, other)
+        self.assertResult(seq, [1, 2, 3])
+
+    def test_other_pad_means_other_files(self):
+        """/a/b.1.x is not /a/b.0001.x, but both pads name /a/b.1000.x."""
+        wide = self.make([1, 1000])
+        narrow = sequences.FileSequence(
+            name=self._name, ext="x", frames=[1, 1000], pad=1
+        )
+        self.assertResult(wide & narrow, [1000])
+        self.assertResult(wide - narrow, [1])
+        self.assertEqual(list((narrow & wide).frames), ["1000"])
+        self.assertEqual(list((narrow - wide).frames), ["1"])
+        for op in (operator.or_, operator.xor, operator.ior, operator.ixor):
+            with self.subTest(op=op.__name__), self.assertRaises(ValueError):
+                op(wide, narrow)
+        self.assertResult(wide, [1, 1000])
+
+        thousand = sequences.FileSequence(
+            name=self._name, ext="x", frames=[1000, 1001], pad=1
+        )
+        self.assertResult(wide | thousand, [1, 1000, 1001])
+
+    def test_frame_sequence_with_a_file_sequence_gives_a_frame_sequence(self):
+        """A FrameSequence on the left stays a FrameSequence."""
+        frames = sequences.FrameSequence([1, 2, 3, 4], pad=4)
+        files = self.make([2, 3])
+        cases = [
+            (operator.sub, [1, 4]),
+            (operator.and_, [2, 3]),
+            (operator.or_, [1, 2, 3, 4]),
+            (operator.xor, [1, 4]),
+        ]
+        for op, expected in cases:
+            with self.subTest(op=op.__name__):
+                result = op(frames, files)
+                self.assertIs(type(result), sequences.FrameSequence)
+                self.assertEqual(result.pad, 4)
+                self.assertEqual(list(result), _padded(expected))
+        self.assertEqual(list(frames), _padded([1, 2, 3, 4]))
+        self.assertEqual(list(files.frames), _padded([2, 3]))
+
+    def test_and_and_minus_keep_only_their_frames_stats(self):
+        """& and - keep the stats of the frames they keep, and no others."""
+        left = self.make([1, 2, 3])
+        self.cache(left, {1: 10, 2: 20, 3: 30})
+        right = self.make([2, 3, 4])
+        self.cache(right, {2: 200, 3: 300, 4: 400})
+
+        self.assertEqual(_sizes(left & right), {2: 20, 3: 30})
+        self.assertEqual(_sizes(left - right), {1: 10})
+        self.assertEqual(_sizes(left), {1: 10, 2: 20, 3: 30})
+
+    def test_or_takes_the_right_side_stats_on_conflict(self):
+        """| keeps both sides' stats; the right side wins a shared frame."""
+        left = self.make([1, 2, 3])
+        self.cache(left, {1: 10, 2: 20, 3: 30})
+        right = self.make([2, 3, 4])
+        self.cache(right, {2: 200, 3: 300, 4: 400})
+
+        union = left | right
+        self.assertEqual(_sizes(union), {1: 10, 2: 200, 3: 300, 4: 400})
+        self.assertEqual(union.size, 910)
+        self.assertEqual(_sizes(left), {1: 10, 2: 20, 3: 30})
+
+    def test_and_assign_drops_stats_and_keeps_the_dict(self):
+        """&= drops the stats of dropped frames, in the dict stat() gave."""
+        left = self.make([1, 2, 3])
+        self.cache(left, {1: 10, 2: 20, 3: 30})
+        right = self.make([2, 3, 4])
+        stats = left.stat()
+
+        left &= right
+        self.assertIs(left.stat(), stats)
+        self.assertEqual(_sizes(left), {2: 20, 3: 30})
+        self.assertIsNone(left.stat(1))
+        self.assertEqual(left.size, 50)
+
+    def test_or_assign_takes_right_stats_and_keeps_the_dict(self):
+        """|= takes the right side's stats, in the dict stat() gave."""
+        left = self.make([1, 2, 3])
+        self.cache(left, {1: 10, 2: 20, 3: 30})
+        right = self.make([2, 3, 4])
+        self.cache(right, {2: 200, 3: 300, 4: 400})
+        stats = left.stat()
+
+        left |= right
+        self.assertIs(left.stat(), stats)
+        self.assertEqual(_sizes(left), {1: 10, 2: 200, 3: 300, 4: 400})
+        self.assertEqual(left.size, 910)
+
+    def test_self_operand_in_place_drops_every_stat(self):
+        """seq ^= seq and seq -= seq empty the sequence and its stats."""
+        for op in (operator.ixor, operator.isub):
+            with self.subTest(op=op.__name__):
+                seq = self.make()
+                self.cache(seq, {1: 10, 2: 20, 3: 30})
+                stats = seq.stat()
+                result = op(seq, seq)
+                self.assertIs(result, seq)
+                self.assertEqual(len(seq), 0)
+                self.assertIs(seq.stat(), stats)
+                self.assertEqual(stats, {})
+
+    def test_clear_empties_stat_in_place(self):
+        """clear() removes the frames and empties stat(), in the same dict."""
+        seq = self.make()
+        self.cache(seq, {1: 10, 2: 20, 3: 30})
+        stats = seq.stat()
+
+        seq.clear()
+        self.assertIs(seq.stat(), stats)
+        self.assertEqual(stats, {})
+        self.assertEqual(len(seq), 0)
+        self.assertIsNone(seq.size)
+
+    def test_clear_never_discards_one_frame_at_a_time(self):
+        """clear() drops the store in one step: discard() is not called."""
+
+        class CountingDiscards(sequences.FileSequence):
+            """A FileSequence that counts its discard() calls."""
+
+            discards = 0
+
+            def discard(self, value):
+                """Count the call, then discard as usual."""
+                self.discards += 1
+                super().discard(value)
+
+        seq = CountingDiscards(
+            name=self._name, ext="x", frames=list(range(1, 1001)), pad=4
+        )
+        self.cache(seq, {5: 3})
+        seq.clear()
+        self.assertEqual(seq.discards, 0)
+        self.assertEqual(len(seq), 0)
+        self.assertEqual(seq.stat(), {})
+
+    def test_pop_returns_the_file_name_and_drops_its_stat(self):
+        """pop() returns the lowest file's name and forgets its stat."""
+        seq = self.make()
+        self.cache(seq, {1: 10, 2: 20, 3: 30})
+
+        self.assertEqual(_posix(seq.pop()), "/a/b.0001.x")
+        self.assertEqual(list(seq.frames), _padded([2, 3]))
+        self.assertEqual(_sizes(seq), {2: 20, 3: 30})
+        self.assertIsNone(seq.stat(1))
+
+    def test_pop_on_an_empty_sequence_raises_key_error(self):
+        """pop() with no files left raises KeyError."""
+        with self.assertRaises(KeyError):
+            self.make([]).pop()
+
+    def test_negative_frame_is_a_member(self):
+        """-5 is in a sequence that holds frame -5."""
+        seq = self.make([-5, 1])
+        self.assertIn(-5, seq)
+        self.assertNotIn(-6, seq)

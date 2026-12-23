@@ -6,6 +6,8 @@ import io
 import json
 import os
 import shlex
+import subprocess
+import sys
 import tempfile
 import time
 from typing import Any
@@ -13,6 +15,7 @@ import unittest
 from unittest import mock
 
 import seqparse
+from seqparse import seqparse as seqparse_module
 from seqparse import sequences, test
 from seqparse.cli import seqls
 from seqparse.test import test_windows_paths
@@ -21,6 +24,11 @@ from seqparse.test import test_windows_paths
 def _debug_main(args, **kwargs) -> Any:
     """Run seqls.main, returning its result (typed loosely for the tests)."""
     return seqls.main(args, _debug=True, **kwargs)
+
+
+def _posix(text: str) -> str:
+    """Path text with the native separators replaced by "/"."""
+    return text.replace(os.sep, "/")
 
 
 ###############################################################################
@@ -630,3 +638,175 @@ class TestStdinInput(_RealFilesTestCase):
                 ):
                     seqls.parse_args([option, "-"])
                 self.assertIn("not names from stdin", stderr.getvalue())
+
+
+class TestMissingAcrossAHugeGap(_RealFilesTestCase):
+    """seqls -m with frames 1 and 10**12: the gap is never enumerated."""
+
+    def setUp(self):
+        """Two files, a trillion frames apart (one sequence, pad 1)."""
+        super().setUp()
+        self.touch("log.1.txt", size=2)
+        self.touch("log.1000000000000.txt", size=2)
+        self.expected = os.path.join(self.root, "log.2-999999999999.txt")
+
+    def test_text_shows_the_gap(self):
+        """-m prints the sequence with its missing frames."""
+        lines = [_posix(line) for line in self.run_seqls("-m")]
+        self.assertEqual(lines, [_posix(self.expected)])
+
+    def test_long_text_lines(self):
+        """-m -l has no size or time, only the dashes and the path."""
+        lines = [_posix(line) for line in self.run_seqls("-m", "-l")]
+        self.assertEqual(lines, ["----  ----  " + _posix(self.expected)])
+
+    def test_json_shows_the_gap(self):
+        """--json -m describes the sequence and its gap."""
+        (record,) = json.loads(self.run_seqls("--json", "-m"))
+        self.assertEqual(record["frames"], "1,1000000000000")
+        self.assertEqual(record["count"], 2)
+        self.assertEqual((record["first"], record["last"]), (1, 10**12))
+        self.assertEqual(record["missing"], "2-999999999999")
+
+
+class TestDiskStatCalls(_RealFilesTestCase):
+    """Only the files whose size or time is shown are statted."""
+
+    def setUp(self):
+        """Three frames of a sequence (one gap) and a singleton."""
+        super().setUp()
+        self.touch("plate.0001.exr", "plate.0002.exr", "plate.0004.exr", size=5)
+        self.touch("notes.txt", size=3)
+
+    def count_stats(self, *options):
+        """Run seqls; return its result and the number of stat calls."""
+        original = seqparse_module._stat
+        with mock.patch.object(
+            seqparse_module, "_stat", wraps=original
+        ) as stat:
+            result = self.run_seqls(*options)
+        return result, stat.call_count
+
+    def test_missing_text_reads_no_stats(self):
+        """-m -l prints no size or time, so nothing is statted."""
+        _, calls = self.count_stats("-m", "-l")
+        self.assertEqual(calls, 0)
+
+    def test_long_format_stats_each_file_once(self):
+        """-l shows every file, so each one is statted once."""
+        _, calls = self.count_stats("-l")
+        self.assertEqual(calls, 4)
+
+    def test_seqs_only_long_stats_sequence_files_only(self):
+        """-S -l leaves the singleton out, so it is not statted."""
+        _, calls = self.count_stats("-S", "-l")
+        self.assertEqual(calls, 3)
+
+    def test_empty_stats_sequence_files_only(self):
+        """--empty only looks inside sequences."""
+        _, calls = self.count_stats("--empty")
+        self.assertEqual(calls, 3)
+
+    def test_json_missing_long_still_reads_sizes(self):
+        """--json -m -l keeps the sizes of the sequences that have gaps."""
+        text, calls = self.count_stats("--json", "-m", "-l")
+        (record,) = json.loads(text)
+        self.assertEqual(calls, 3)
+        self.assertIsNotNone(record["size"])
+        self.assertEqual(record["size"], 15)
+
+
+###############################################################################
+# class: TestSeqlsErrors
+
+
+class TestSeqlsErrors(unittest.TestCase):
+    """How seqls copes with problems on disk and with its output."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = temp.name
+        for name in ("a.0001.exr", "a.0002.exr", "a.0003.exr", "single.txt"):
+            with open(os.path.join(self.root, name), "w"):
+                pass
+
+    def _scan_without(self, *gone, batched=True):
+        """Scan with stats, as if the named files vanished after listing."""
+        real_stat = seqparse_module._stat
+
+        def fake_stat(file_name, entry=None):
+            if os.path.basename(file_name) in gone:
+                raise FileNotFoundError(file_name)
+            return real_stat(file_name, entry)
+
+        parser = seqparse_module.Seqparse()
+        parser.scan_options["stat"] = True
+        with mock.patch.object(seqparse_module, "_stat", fake_stat):
+            if batched:
+                parser.scan_path(self.root)
+            else:
+                with os.scandir(self.root) as entries:
+                    for entry in sorted(entries, key=lambda x: x.name):
+                        parser.add_file(entry)  # type: ignore[arg-type]
+        return [os.path.basename(str(x)) for x in parser.output()]
+
+    def test_vanished_files_are_left_out(self):
+        for batched in (True, False):
+            with self.subTest(batched=batched):
+                self.assertEqual(
+                    self._scan_without(
+                        "a.0002.exr", "single.txt", batched=batched
+                    ),
+                    ["a.0001,0003.exr"],
+                )
+                self.assertEqual(
+                    self._scan_without(
+                        "a.0001.exr",
+                        "a.0002.exr",
+                        "a.0003.exr",
+                        batched=batched,
+                    ),
+                    ["single.txt"],
+                )
+
+    def test_missing_file_named_directly_still_raises(self):
+        parser = seqparse_module.Seqparse()
+        parser.scan_options["stat"] = True
+        with self.assertRaises(FileNotFoundError):
+            parser.add_file(os.path.join(self.root, "a.0009.exr"))
+
+    def test_unreadable_path_is_reported(self):
+        missing = os.path.join(self.root, "nope")
+        for extra in ([], ["--json"]):
+            with self.subTest(extra=extra):
+                args = seqls.parse_args([*extra, missing, self.root])
+                out, err = io.StringIO(), io.StringIO()
+                with (
+                    contextlib.redirect_stdout(out),
+                    contextlib.redirect_stderr(err),
+                    self.assertRaises(SystemExit) as caught,
+                ):
+                    seqls.main(args)
+                self.assertEqual(caught.exception.code, 1)
+                self.assertIn(f"seqls: {missing}: ", err.getvalue())
+                self.assertEqual(len(err.getvalue().splitlines()), 1)
+                self.assertIn("a.0001-0003.exr", out.getvalue())
+
+    @unittest.skipIf(os.name == "nt", "Windows reports a closed pipe as EINVAL")
+    def test_closed_output_is_quiet(self):
+        root = os.path.dirname(os.path.dirname(seqparse.__file__))
+        read_end, write_end = os.pipe()
+        os.close(read_end)
+        try:
+            result = subprocess.run(
+                [sys.executable, "-m", "seqparse.cli.seqls", self.root],
+                stdout=write_end,
+                stderr=subprocess.PIPE,
+                env={**os.environ, "PYTHONPATH": root},
+                check=False,
+            )
+        finally:
+            os.close(write_end)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr, b"")

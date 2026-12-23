@@ -8,7 +8,7 @@ from collections.abc import Iterable, Iterator, MutableSequence, MutableSet
 import itertools
 import operator
 import os
-from typing import Any, overload, SupportsInt, TypeAlias
+from typing import Any, overload, Self, SupportsInt, TypeAlias
 
 import seqparse
 from seqparse import regex
@@ -74,6 +74,17 @@ def _exact_frame(value: object) -> int | None:
     except (TypeError, ValueError, OverflowError):
         return None
     return number if number == value else None
+
+
+def _run_text(first: int, last: int, length: int, step: int, spec: str) -> str:
+    """Render a run of evenly spaced frames, eg "0001-0009x2"."""
+    text = format(first, spec)
+    if length == 1:
+        return text
+    if length == 2:  # noqa: PLR2004 - a pair is written "a,b"
+        return f"{text},{format(last, spec)}"
+    text = f"{text}-{format(last, spec)}"
+    return f"{text}x{step}" if step > 1 else text
 
 
 def _is_correctly_padded(value: str, pad: int) -> bool:
@@ -557,6 +568,97 @@ class FrameSequence(MutableSet[str], regex.SeqparseRegexMixin):
         for item in value:
             self.add(item)
 
+    def clear(self) -> None:
+        """Remove every frame (per standard set)."""
+        self._frames = array.array("q")
+        self._pending = array.array("q")
+        self._ordered = True
+        self._dirty = True
+
+    def pop(self) -> str:
+        """Remove and return the first item; KeyError if there is none."""
+        self._sync()
+        if not self._frames:
+            raise KeyError("pop from an empty sequence")
+        number = self._frames[0]
+        item = self._render_frame(number)
+        self.discard(number)
+        return item
+
+    # The set operators are only defined here: FileSequence adapts the hooks
+    # they use instead. (If it overrode a reflected operator, Python would call
+    # that one first for "frame_seq - file_seq".) The inherited ones cannot
+    # work, because they create the result without its pad, name or extension.
+
+    def __and__(self, other: Iterable[Any]) -> Self:
+        """The frames that are also in other."""
+        if not _is_iterable(other):
+            return NotImplemented
+        return self._with_frames(self._frame_set() & self._matching(other))
+
+    __rand__ = __and__
+
+    def __or__(self, other: Iterable[Any]) -> Self:
+        """The frames of both; raises for items that cannot be added."""
+        if not _is_iterable(other):
+            return NotImplemented
+        frames, stats = self._addable(other)
+        return self._with_frames(self._frame_set() | frames, stats)
+
+    __ror__ = __or__
+
+    def __sub__(self, other: Iterable[Any]) -> Self:
+        """The frames that are not in other."""
+        if not _is_iterable(other):
+            return NotImplemented
+        return self._with_frames(self._frame_set() - self._matching(other))
+
+    def __rsub__(self, other: Iterable[Any]) -> Self:
+        """The frames of other that are not in the sequence."""
+        if not _is_iterable(other):
+            return NotImplemented
+        frames, stats = self._addable(other)
+        return self._with_frames(frames - self._frame_set(), stats)
+
+    def __xor__(self, other: Iterable[Any]) -> Self:
+        """The frames that are in exactly one of the two."""
+        if not _is_iterable(other):
+            return NotImplemented
+        frames, stats = self._addable(other)
+        return self._with_frames(self._frame_set() ^ frames, stats)
+
+    __rxor__ = __xor__
+
+    def __iand__(self, other: Iterable[Any]) -> Self:
+        """Keep only the frames that are also in other."""
+        if not _is_iterable(other):
+            return NotImplemented
+        self._replace_frames(self._frame_set() & self._matching(other))
+        return self
+
+    def __ior__(self, other: Iterable[Any]) -> Self:
+        """Add the frames of other."""
+        if not _is_iterable(other):
+            return NotImplemented
+        frames, stats = self._addable(other)
+        self._replace_frames(self._frame_set() | frames, stats)
+        return self
+
+    def __isub__(self, other: Iterable[Any]) -> Self:
+        """Remove the frames that are in other."""
+        if not _is_iterable(other):
+            return NotImplemented
+        self._replace_frames(self._frame_set() - self._matching(other))
+        return self
+
+    def __ixor__(self, other: Iterable[Any]) -> Self:
+        """Keep the frames that are in exactly one of the two."""
+        if not _is_iterable(other):
+            return NotImplemented
+        frames, stats = self._addable(other)
+        self._replace_frames(self._frame_set() ^ frames, stats)
+        return self
+
     def calculate(self, force: bool = False) -> None:
         """
         Calculate the output file sequence.
@@ -640,6 +742,127 @@ class FrameSequence(MutableSet[str], regex.SeqparseRegexMixin):
                 missing.extend(range(low + 1, high))
         inverted._frames = missing
         return inverted
+
+    def _missing_text(self) -> str:
+        """
+        The missing frames as text: the same as str() of invert()'s frames.
+
+        Works from the ends of each gap instead of creating every missing
+        frame, of which there can be billions (eg when the "frames" are
+        timestamps). The runs are split by the same rules as in calculate().
+        """
+        self._sync()
+        spec = f"0{self._pad}d"
+        parts: list[str] = []
+
+        # The current run: its ends, step and number of frames.
+        first, last, step, length = 0, 0, 0, 0
+        for before, after in itertools.pairwise(self._frames):
+            frame = before + 1
+            while frame < after:
+                gap = frame - last
+                if length > 1 and gap == step == 1:
+                    # Consecutive: the rest of the gap belongs to the run.
+                    length += after - frame
+                    last = after - 1
+                    break
+                if not length:
+                    first, length = frame, 1
+                elif length == 1:
+                    step, length = gap, 2
+                elif gap == step:
+                    length += 1
+                elif length == 2:  # noqa: PLR2004 - the pair is given up
+                    parts.append(_run_text(first, first, 1, 1, spec))
+                    first, step = last, gap
+                else:
+                    parts.append(_run_text(first, last, length, step, spec))
+                    first, length = frame, 1
+                last = frame
+                frame += 1
+        if length:
+            parts.append(_run_text(first, last, length, step, spec))
+        return ",".join(parts)
+
+    def _render_frame(self, number: int) -> str:
+        """What iterating the sequence gives for a frame number."""
+        return f"{number:0{self._pad}d}"
+
+    def _frame_set(self) -> set[int]:
+        """The frame numbers, as a new set."""
+        self._sync()
+        return set(self._frames)
+
+    def _operand_frame(self, item: object) -> int | None:
+        """
+        The frame an item of a set operand stands for (None: not one of ours).
+
+        As in add(), a string is fine unless it has leading zeros and another
+        width than ours.
+        """
+        if not isinstance(item, str):
+            return _exact_frame(item)
+        digits = item.removeprefix("-")
+        if not digits.isdecimal():
+            return None
+        number = int(item)
+        if digits.startswith("0") and item != f"{number:0{self._pad}d}":
+            return None
+        return number
+
+    def _operand_items(self, other: Iterable[Any]) -> Iterable[Any]:
+        """The items of a set operand: bare frames for any sequence."""
+        if not isinstance(other, FrameSequence):
+            return other
+        if other._pad == self._pad:
+            other._sync()
+            return other._frames
+        return FrameSequence.__iter__(other)
+
+    def _matching(self, other: Iterable[Any]) -> set[int]:
+        """The frames in a set operand; items of any other kind are ignored."""
+        found = map(self._operand_frame, self._operand_items(other))
+        return {number for number in found if number is not None}
+
+    def _addable(
+        self, other: Iterable[Any]
+    ) -> tuple[set[int], dict[int, os.stat_result]]:
+        """
+        The frames in a set operand whose frames may end up in the result.
+
+        Returns:
+            The frames, and the disk stats that come with them.
+
+        Raises:
+            ValueError: For an item that cannot be added to the sequence.
+        """
+        frames = FrameSequence(pad=self._pad)
+        for item in self._operand_items(other):
+            number = self._operand_frame(item)
+            # add() knows the other kinds of items, and what to raise.
+            frames.add(item if number is None else number)
+        return frames._frame_set(), {}
+
+    def _with_frames(
+        self,
+        numbers: Iterable[int],
+        stats: dict[int, os.stat_result] | None = None,
+    ) -> Self:
+        """A new sequence like this one, with other frames."""
+        del stats  # only file sequences have them
+        return type(self)(frames=sorted(numbers), pad=self._pad)
+
+    def _replace_frames(
+        self,
+        numbers: Iterable[int],
+        stats: dict[int, os.stat_result] | None = None,
+    ) -> None:
+        """Change the frames in place."""
+        del stats  # only file sequences have them
+        self._frames = _compact(sorted(numbers))
+        self._pending = array.array("q")
+        self._ordered = True
+        self._dirty = True
 
     def _has(self, number: int) -> bool:
         """Whether the frame number is in the sequence."""
@@ -941,9 +1164,12 @@ class FileSequence(FrameSequence):
         """Defining containment logic (per standard set)."""
         if str(item).isdigit():
             return super().__contains__(item)
-        if not isinstance(item, str):
-            return item in set(self)
-        number = self._frame_of_name(item)
+        if isinstance(item, str):
+            number = self._frame_of_name(item)
+        elif str(item).removeprefix("-").isdigit():
+            number = _exact_frame(item)  # a negative frame number
+        else:
+            return False  # 1.0, None, ... are not frames
         return number is not None and self._has(number)
 
     def _frame_of_name(self, item: str) -> int | None:
@@ -1107,6 +1333,83 @@ class FileSequence(FrameSequence):
         number = int(value) if isinstance(value, str) else _exact_frame(value)
         if number is not None and self._stat.pop(number, None) is not None:
             self._dirty = True  # the cached aggregates covered this stat
+
+    def clear(self) -> None:
+        """Remove every frame and its cached disk stats."""
+        super().clear()
+        self._stat.clear()
+
+    def _render_frame(self, number: int) -> str:
+        """What iterating the sequence gives for a frame number."""
+        prefix, suffix = self._name_affixes()
+        return f"{prefix}{super()._render_frame(number)}{suffix}"
+
+    def _operand_frame(self, item: object) -> int | None:
+        """The frame an item stands for; our own file names count too."""
+        number = super()._operand_frame(item)
+        if number is None and isinstance(item, str):
+            number = self._frame_of_name(item)
+        return number
+
+    def _same_files(self, other: FileSequence) -> bool:
+        """Whether other's files are named like ours, apart from the frame."""
+        return (self._full, self._ext) == (other._full, other._ext)
+
+    def _operand_items(self, other: Iterable[Any]) -> Iterable[Any]:
+        """The items of a set operand; file names where the pads differ."""
+        if isinstance(other, FileSequence) and other._pad != self._pad:
+            # "a.1.exr" and "a.0001.exr" are different files, but both pads
+            # name "a.1000.exr".
+            return other
+        return super()._operand_items(other)
+
+    def _matching(self, other: Iterable[Any]) -> set[int]:
+        """The frames in a set operand; other files' frames are not ours."""
+        if isinstance(other, FileSequence) and not self._same_files(other):
+            return set()
+        return super()._matching(other)
+
+    def _addable(
+        self, other: Iterable[Any]
+    ) -> tuple[set[int], dict[int, os.stat_result]]:
+        """The frames (and disk stats) in a set operand that may be added."""
+        if not isinstance(other, FileSequence):
+            return super()._addable(other)
+        if not self._same_files(other):
+            raise ValueError(
+                f"Cannot combine different file sequences: {self._full!r} "
+                f"({self._ext!r}) and {other._full!r} ({other._ext!r})"
+            )
+        return super()._addable(other)[0], other._stat
+
+    def _with_frames(
+        self,
+        numbers: Iterable[int],
+        stats: dict[int, os.stat_result] | None = None,
+    ) -> Self:
+        """A new sequence of the same files, with other frames."""
+        frames = sorted(numbers)
+        made = type(self)(frames=frames, ext=self._ext, pad=self._pad)
+        made.path = self._path
+        made.name = self._name
+        known = {**self._stat, **(stats or {})}
+        made._stat.update((n, known[n]) for n in frames if n in known)
+        return made
+
+    def _replace_frames(
+        self,
+        numbers: Iterable[int],
+        stats: dict[int, os.stat_result] | None = None,
+    ) -> None:
+        """Change the frames in place, with the disk stats to match."""
+        kept = set(numbers)
+        known = {**self._stat, **(stats or {})}
+        removed = self._frame_set() - kept
+        super()._replace_frames(kept)
+        # stat() hands out this dict, so it is updated rather than replaced.
+        self._stat.update((n, known[n]) for n in kept if n in known)
+        for number in removed:
+            self._stat.pop(number, None)
 
     # The parameter name differs from FrameSequence.update (as in 1.0.x), and
     # callers may pass it by keyword, so it cannot be renamed.

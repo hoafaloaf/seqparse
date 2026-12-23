@@ -34,7 +34,14 @@ __all__ = (
 
 def run_main() -> None:  # pragma: no cover
     """Main entry point into the script."""
-    main(parse_args(sys.argv[1:]))
+    try:
+        main(parse_args(sys.argv[1:]))
+        sys.stdout.flush()
+    except BrokenPipeError:
+        # The reader (eg "head") has gone. Point stdout elsewhere so that the
+        # flush at exit does not fail too.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(1)
 
 
 def main(
@@ -50,6 +57,10 @@ def main(
         _debug (bool, optional): Return the result instead of printing it.
         stdin (iterable of str, optional): The lines to read file names from
             when the search paths include "-". Defaults to sys.stdin.
+
+    Raises:
+        SystemExit: With status 1, after listing everything else, if any
+            search path could not be read (not with _debug).
     """
     if args.version:
         # Print the version and exit.
@@ -58,7 +69,8 @@ def main(
         print(seqparse.get_version(pretty=True))
         return None
 
-    parser = _load(args, sys.stdin if stdin is None else stdin)
+    errors: list[OSError] = []
+    parser = _load(args, sys.stdin if stdin is None else stdin, errors)
 
     if args.json:
         text = json_output(
@@ -69,6 +81,7 @@ def main(
         if _debug:
             return text
         print(text)
+        _exit_on(errors)
         return None
 
     output = _text_lines(parser, args)
@@ -79,13 +92,26 @@ def main(
     for line in output:
         print(line)
 
+    _exit_on(errors)
     return None
 
 
+def _exit_on(errors: list[OSError]) -> None:
+    """Exit with status 1 if any search path could not be read."""
+    if errors:
+        sys.exit(1)
+
+
 def _load(
-    args: argparse.Namespace, stdin: Iterable[str]
+    args: argparse.Namespace,
+    stdin: Iterable[str],
+    errors: list[OSError],
 ) -> seqparse_module.Seqparse:
-    """Scan the search paths and read any names from stdin."""
+    """
+    Scan the search paths and read any names from stdin.
+
+    A path that cannot be read is reported on stderr and added to errors.
+    """
     if args.max_levels[0] != -1:
         args.max_levels[0] = max(args.max_levels[0], 0)
     if args.min_levels[0] != -1:
@@ -97,12 +123,23 @@ def _load(
     }
 
     parser = seqparse.get_parser()
+    # Disk stats can cost a network round trip per file: only ask for the ones
+    # that are shown. Missing files have none (JSON describes the others).
+    long_format = args.long_format and (args.json or not args.missing)
     parser.scan_options.update(
-        {"all": args.all, "stat": args.long_format or args.empty}
+        {"all": args.all, "stat": long_format or args.empty}
     )
+    parser._stat_singletons = not args.seqs_only
 
     for search_path in sorted(p for p in args.search_path if p != "-"):
-        parser.scan_path(os.path.abspath(search_path), **scan_opts)
+        try:
+            parser.scan_path(os.path.abspath(search_path), **scan_opts)
+        except OSError as error:
+            errors.append(error)
+            print(
+                f"seqls: {error.filename or search_path}: {error.strerror}",
+                file=sys.stderr,
+            )
 
     if "-" in args.search_path:
         for name in _read_names(stdin):
@@ -115,12 +152,30 @@ def _text_lines(
     parser: seqparse_module.Seqparse, args: argparse.Namespace
 ) -> list[str]:
     """The lines of text output for what the parser found."""
-    items = parser.output(missing=args.missing, seqs_only=args.seqs_only)
+    if args.missing:
+        return _missing_lines(
+            parser.output(seqs_only=True), long_format=args.long_format
+        )
+    items = parser.output(seqs_only=args.seqs_only)
     if args.empty:
         items = _empty_files(items)
     if args.long_format:
         return long_format_output(items, args.human_readable)
     return [str(x) for x in items]
+
+
+def _missing_lines(
+    items: Iterable[sequences.FileSequence], long_format: bool
+) -> list[str]:
+    """The missing files of each sequence that has gaps."""
+    # Files that do not exist have no size or time to show.
+    prefix = "----  ----  " if long_format else ""
+    lines: list[str] = []
+    for item in items:
+        missing = item._missing_text()
+        if missing:
+            lines.append(f"{prefix}{item._get_sequence_output(missing)}")
+    return lines
 
 
 def _read_names(lines: Iterable[str]) -> Iterator[str]:
@@ -207,7 +262,7 @@ def json_output(
                 )
             continue
 
-        missing = item.invert().pretty_frames
+        missing = item._missing_text()
         if only_missing and not missing:
             continue
 

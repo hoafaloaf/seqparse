@@ -1,11 +1,13 @@
 """Test file sequence discovery on disk."""
 
 import os
-from typing import Any
+import tempfile
+from typing import Any, cast
 import unittest
 from unittest import mock
 
 import seqparse
+from seqparse import seqparse as seqparse_module
 from seqparse import sequences, test
 
 ###############################################################################
@@ -515,3 +517,282 @@ class TestSeqparseModule(unittest.TestCase):
             seqparse.invert(seqparse.get_parser())  # pyright: ignore[reportArgumentType]
 
         self.assertEqual(seqparse.get_version(), seqparse.__version__)
+
+
+###############################################################################
+# class: TestScanPaths
+
+_TREE_FILES = (
+    "shot.0001.exr",
+    "shot.0002.exr",
+    "shot.0003.exr",
+    "plate.0101.tif",
+    "plate.0102.tif",
+    "a.1.x",
+    "a.10.x",
+    "a.0001.x",
+    "0001.exr",
+    "0002.exr",
+    "foo.1-3.exr",
+    "big.1234567890123456789012345.exr",
+    "notes.txt",
+    "readme",
+    os.path.join("sub", "inner.0001.exr"),
+    os.path.join("sub", "inner.0002.exr"),
+)
+
+
+def _posix(path):
+    """A path with native separators written with "/", for comparisons."""
+    return path.replace(os.sep, "/")
+
+
+def _make_files(root, names):
+    """Create files (whose contents are their names) under root."""
+    for name in names:
+        path = os.path.join(root, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(name)
+
+
+def _names(parser):
+    """The parser's output as "/"-separated paths."""
+    return [_posix(str(x)) for x in parser.output()]
+
+
+class TestScanPaths(unittest.TestCase):
+    """Test the bulk and per-file scan paths on real directories."""
+
+    def setUp(self):
+        """Give each test its own temporary root directory."""
+        self.root = self.enterContext(tempfile.TemporaryDirectory())
+
+    def test_per_file_path_matches_bulk_path(self):
+        """Seqparse: A subclass scanning per file matches the bulk scan."""
+        _make_files(self.root, _TREE_FILES)
+
+        class PerFile(seqparse_module.Seqparse):
+            """Overrides add_file only to call super, so it scans per file."""
+
+            def add_file(self, file_name):
+                super().add_file(file_name)
+
+        for stat in (False, True):
+            with self.subTest(stat=stat):
+                bulk = seqparse.get_parser()
+                per_file = PerFile()
+                bulk.scan_options["stat"] = stat
+                per_file.scan_options["stat"] = stat
+                bulk.scan_path(self.root)
+                per_file.scan_path(self.root)
+
+                self.assertFalse(bulk._customized())
+                self.assertTrue(per_file._customized())
+
+                names = _names(bulk)
+                self.assertEqual(_names(per_file), names)
+                self.assertIn(
+                    _posix(
+                        os.path.join(self.root, "sub", "inner.0001,0002.exr")
+                    ),
+                    names,
+                )
+                self.assertIn(
+                    _posix(os.path.join(self.root, "foo.1-3.exr")), names
+                )
+                self.assertEqual(
+                    [(x.size, x.mtime) for x in per_file.output()],
+                    [(x.size, x.mtime) for x in bulk.output()],
+                )
+
+    def test_generator_of_entries_is_accepted(self):
+        """Seqparse: _add_from_scan takes a generator of DirEntry objects."""
+        flat = os.path.join(self.root, "flat")
+        _make_files(flat, ("shot.0001.exr", "shot.0002.exr", "notes.txt"))
+
+        expected = seqparse.get_parser()
+        expected.scan_path(flat)
+
+        parser = seqparse.get_parser()
+        with os.scandir(flat) as it:
+            parser._add_from_scan(entry for entry in it)
+        self.assertEqual(_names(parser), _names(expected))
+        self.assertEqual(len(_names(parser)), 2)
+
+        empty = os.path.join(self.root, "empty")
+        os.makedirs(empty)
+        for label in ("list", "iterator", "empty directory"):
+            with self.subTest(label):
+                parser = seqparse.get_parser()
+                if label == "list":
+                    parser._add_from_scan([])
+                elif label == "iterator":
+                    parser._add_from_scan(iter(()))
+                else:
+                    with os.scandir(empty) as it:
+                        parser._add_from_scan(entry for entry in it)
+                self.assertEqual(len(parser.locations), 0)
+                self.assertEqual(_names(parser), [])
+
+    def test_stat_failure_keeps_files_added_before_it(self):
+        """Seqparse: A failing stat keeps earlier files and the failing one."""
+
+        class DirEntry:
+            """A stand-in for os.DirEntry whose stat may fail."""
+
+            def __init__(self, path, fail):
+                self.name = os.path.basename(path)
+                self.path = path
+                self._fail = fail
+
+            def stat(self, follow_symlinks=True):
+                if self._fail:
+                    raise PermissionError(self.path)
+                return os.stat(self.path)
+
+        cases = (
+            (
+                "frame",
+                ("shot.0001.exr", "shot.0002.exr", "shot.0003.exr"),
+                ["shot.0001,0002.exr"],
+            ),
+            (
+                "singleton",
+                ("a.jpg", "b.jpg", "c.jpg"),
+                ["a.jpg", "b.jpg"],
+            ),
+        )
+        for label, names, expected in cases:
+            with self.subTest(label):
+                root = os.path.join(self.root, label)
+                _make_files(root, names)
+                # The third entry is the one whose stat fails.
+                entries = [
+                    DirEntry(os.path.join(root, name), index == 2)
+                    for index, name in enumerate(names)
+                ]
+
+                parser = seqparse.get_parser()
+                parser.scan_options["stat"] = True
+                with self.assertRaises(PermissionError):
+                    parser._add_from_scan(cast(Any, entries))
+
+                self.assertEqual(
+                    _names(parser),
+                    [_posix(os.path.join(root, name)) for name in expected],
+                )
+
+    def test_add_file_override_is_called_per_file(self):
+        """Seqparse: An overridden add_file is called once per scanned file."""
+        _make_files(self.root, _TREE_FILES)
+        seen = []
+
+        class AddFile(seqparse_module.Seqparse):
+            """Records each DirEntry passed to add_file."""
+
+            def add_file(self, file_name):
+                seen.append(_posix(os.fspath(file_name)))
+                super().add_file(file_name)
+
+        parser = AddFile()
+        parser.scan_path(self.root)
+
+        expected = sorted(
+            _posix(os.path.join(self.root, name)) for name in _TREE_FILES
+        )
+        self.assertEqual(sorted(seen), expected)
+        self.assertEqual(len(_names(parser)), 10)
+
+    def test_add_file_set_on_the_instance_is_called_per_file(self):
+        """Seqparse: A hook assigned to one parser is honored too."""
+        _make_files(self.root, _TREE_FILES)
+        parser = seqparse.get_parser()
+        with mock.patch.object(
+            parser, "add_file", wraps=parser.add_file
+        ) as add_file:
+            parser.scan_path(self.root)
+        self.assertEqual(add_file.call_count, len(_TREE_FILES))
+
+    def test_parser_state_without_newer_attributes(self):
+        """Seqparse: A parser pickled by an older 2.0.0rc still scans."""
+        _make_files(self.root, ("notes.txt",))
+        parser = seqparse_module.Seqparse.__new__(seqparse_module.Seqparse)
+        parser.__dict__.update(
+            {
+                name: value
+                for name, value in vars(seqparse.get_parser()).items()
+                if name in ("_locs", "_options")
+            }
+        )
+        parser.scan_options["stat"] = True
+        parser.scan_path(self.root)
+        self.assertEqual([x.size for x in parser.output()], [len("notes.txt")])
+
+    def test_add_path_override_is_called_per_file(self):
+        """Seqparse: An overridden _add_path is called once per scanned file."""
+        _make_files(self.root, _TREE_FILES)
+        seen = []
+
+        class AddPath(seqparse_module.Seqparse):
+            """Records each path passed to _add_path."""
+
+            def _add_path(self, path, on_disk, entry):
+                seen.append((_posix(path), on_disk))
+                super()._add_path(path, on_disk, entry)
+
+        parser = AddPath()
+        parser.scan_path(self.root)
+
+        expected = sorted(
+            _posix(os.path.join(self.root, name)) for name in _TREE_FILES
+        )
+        self.assertEqual(sorted(path for path, _ in seen), expected)
+        self.assertTrue(all(on_disk for _, on_disk in seen))
+
+    def test_scandir_walk_override_files_each_under_its_directory(self):
+        """Seqparse: Entries from two directories in one list stay separate."""
+        one = os.path.join(self.root, "one")
+        two = os.path.join(self.root, "two")
+        _make_files(one, ("a.0001.exr", "a.0002.exr", "solo.jpg"))
+        _make_files(two, ("a.0001.exr", "b.0007.tif"))
+
+        class Walker(seqparse_module.Seqparse):
+            """Yields the entries of both directories in a single list."""
+
+            def _scandir_walk(self, *args, **kwargs):
+                entries = []
+                for path in (one, two):
+                    with os.scandir(path) as it:
+                        entries.extend(it)
+                yield 0, [], entries
+
+        parser = Walker()
+        parser.scan_path(self.root)
+
+        self.assertEqual(
+            _names(parser),
+            [
+                _posix(os.path.join(one, "a.0001,0002.exr")),
+                _posix(os.path.join(one, "solo.jpg")),
+                _posix(os.path.join(two, "a.0001.exr")),
+                _posix(os.path.join(two, "b.0007.tif")),
+            ],
+        )
+
+    def test_scanning_same_directory_twice_adds_no_duplicates(self):
+        """Seqparse: A second scan of the same directory adds nothing."""
+        _make_files(self.root, _TREE_FILES)
+
+        for stat in (False, True):
+            with self.subTest(stat=stat):
+                parser = seqparse.get_parser()
+                parser.scan_options["stat"] = stat
+                parser.scan_path(self.root)
+                once = _names(parser)
+                parser.scan_path(self.root)
+                twice = _names(parser)
+
+                self.assertTrue(once)
+                self.assertEqual(twice, once)
+                self.assertEqual(len(set(twice)), len(twice))
