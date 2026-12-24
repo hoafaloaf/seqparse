@@ -304,13 +304,18 @@ class TestAggregateStats(unittest.TestCase):
         self.assertEqual(seq.size, 7)
 
 
+def _created(fseq):
+    """An equal sequence that holds every frame, to check the shortcuts."""
+    return sequences.FrameSequence([int(x) for x in fseq], pad=fseq.pad)
+
+
 class TestMissingText(unittest.TestCase):
-    """FrameSequence._missing_text() is str(invert()), without the frames."""
+    """_missing_text() and str(invert()) match creating every frame."""
 
     def assertMatchesInvert(self, fseq, expected=None):
         """The text is the same as invert()'s, and as the expected text."""
         text = fseq._missing_text()
-        self.assertEqual(text, str(fseq.invert()))
+        self.assertEqual(text, str(_created(fseq.invert())))
         if expected is not None:
             self.assertEqual(text, expected)
 
@@ -331,7 +336,7 @@ class TestMissingText(unittest.TestCase):
             ]
             fseq = sequences.FrameSequence(frames, pad=pad)
             text = fseq._missing_text()
-            expected = str(fseq.invert())
+            expected = str(_created(fseq.invert()))
             if text != expected:
                 mismatches.append((frames, pad, text, expected))
         self.assertEqual(mismatches[:5], [])
@@ -379,3 +384,93 @@ class TestMissingText(unittest.TestCase):
         """Almost a trillion missing frames: only the text is built."""
         fseq = sequences.FrameSequence([1, 10**12], pad=1)
         self.assertEqual(fseq._missing_text(), "2-999999999999")
+
+
+class TestLazyInvert(unittest.TestCase):
+    """invert() behaves like a sequence that holds every missing frame."""
+
+    def setUp(self):
+        """Use the lazy store however few frames are missing."""
+        for name in ("_LAZY_MIN", "_LAZY_RATIO"):
+            patcher = mock.patch.object(sequences, name, 0)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def pair(self):
+        """An inverted sequence and its expected frames."""
+        inverted = sequences.FrameSequence([1, 4, 5, 9], pad=2).invert()
+        return inverted, ["02", "03", "06", "07", "08"]
+
+    def test_reads(self):
+        """Length, membership, iteration and text."""
+        inverted, expected = self.pair()
+        self.assertEqual(len(inverted), 5)
+        self.assertEqual(list(inverted), expected)
+        self.assertEqual(list(reversed(inverted)), expected[::-1])
+        self.assertIn(7, inverted)
+        self.assertNotIn(5, inverted)
+        self.assertEqual(str(inverted), "02,03,06-08")
+        self.assertTrue(inverted.is_padded)
+
+    def test_changes(self):
+        """Every way of changing the frames still works."""
+        for change, expected in (
+            (lambda x: x.add(5), "02,03,05-08"),
+            (lambda x: x.discard(6), "02,03,07,08"),
+            (lambda x: x.discard(5), "02,03,06-08"),
+            (lambda x: x.pop(), "03,06-08"),
+            (lambda x: x.clear(), ""),
+            (lambda x: x.__ior__({"10"}), "02,03,06-08,10"),
+        ):
+            inverted, _ = self.pair()
+            change(inverted)
+            self.assertEqual(str(inverted), expected)
+
+    def test_store_indexing(self):
+        """The lazy store indexes and slices like the list it stands for."""
+        store = self.pair()[0]._frames
+        self.assertIsInstance(store, sequences._Gaps)
+        expected = [2, 3, 6, 7, 8]
+        self.assertEqual([store[i] for i in range(-5, 5)], expected * 2)
+        self.assertEqual(store[1:4], expected[1:4])
+        self.assertRaises(IndexError, store.__getitem__, 5)
+
+    def test_few_missing_frames_are_created(self):
+        """Not worth indexing the gaps."""
+        with mock.patch.object(sequences, "_LAZY_MIN", 100):
+            store = self.pair()[0]._frames
+        self.assertEqual(list(store), [2, 3, 6, 7, 8])
+        self.assertNotIsInstance(store, sequences._Gaps)
+
+    def test_source_changes_do_not_show(self):
+        """The result is a snapshot."""
+        source = sequences.FrameSequence([1, 3])
+        inverted = source.invert()
+        source.add(2)
+        source.add(6)
+        self.assertEqual(list(inverted), ["2"])
+
+    def test_copies(self):
+        """Pickling, cloning and inverting again."""
+        inverted, expected = self.pair()
+        for protocol in range(2, pickle.HIGHEST_PROTOCOL + 1):
+            copy = pickle.loads(pickle.dumps(inverted, protocol))
+            self.assertEqual(list(copy), expected)
+        self.assertEqual(str(inverted.invert()), "04,05")
+        fseq = sequences.FileSequence("a", [1, 4], ext="exr").invert()
+        self.assertEqual(str(sequences.FileSequence(fseq)), "a.2,3.exr")
+
+    def test_huge_gap(self):
+        """Billions of missing frames are not created."""
+        fseq = sequences.FileSequence("a", [1, 10**10], ext="exr")
+        inverted = fseq.invert()
+        self.assertEqual(len(inverted), 10**10 - 2)
+        self.assertEqual(str(inverted), "a.2-9999999999.exr")
+        self.assertIn("a.5000000000.exr", inverted)
+        self.assertEqual(next(iter(inverted)), "a.2.exr")
+
+    def test_frames_beyond_64_bits(self):
+        """Gaps between frames too big for the compact store."""
+        big = 2**70
+        inverted = sequences.FrameSequence([big, big + 3]).invert()
+        self.assertEqual(list(inverted), [str(big + 1), str(big + 2)])

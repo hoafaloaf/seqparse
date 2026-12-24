@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import array
 import bisect
-from collections.abc import Iterable, Iterator, MutableSequence, MutableSet
+from collections.abc import (
+    Iterable,
+    Iterator,
+    MutableSequence,
+    MutableSet,
+    Sequence,
+)
 import itertools
 import operator
 import os
@@ -59,6 +65,13 @@ FrameStore: TypeAlias = MutableSequence[int]
 _SMALL_MERGE = 32
 
 
+# invert() creates the missing frames unless there are more than _LAZY_MIN of
+# them plus _LAZY_RATIO for each frame present: below that, creating them is
+# cheaper than indexing the gaps.
+_LAZY_MIN = 65536
+_LAZY_RATIO = 8
+
+
 def _compact(values: list[int]) -> FrameStore:
     """Store sorted, unique frames as compactly as their size allows."""
     try:
@@ -85,6 +98,108 @@ def _run_text(first: int, last: int, length: int, step: int, spec: str) -> str:
         return f"{text},{format(last, spec)}"
     text = f"{text}-{format(last, spec)}"
     return f"{text}x{step}" if step > 1 else text
+
+
+class _Gaps(Sequence[int]):
+    """
+    The frames missing from some sorted frames, without creating them.
+
+    A read-only frame store: it keeps only the ends of each gap. A sequence
+    that has to change its frames turns it into a real one first.
+    """
+
+    __slots__ = ("_highs", "_lows", "_totals", "source")
+
+    def __init__(self, source: Sequence[int]) -> None:
+        """Index the gaps of source, which must not change afterwards."""
+        self.source = source
+        lows, highs, totals = [], [], []
+        total = 0
+        for before, after in itertools.pairwise(source):
+            if after - before > 1:
+                total += after - before - 1
+                lows.append(before + 1)
+                highs.append(after)
+                totals.append(total)
+        self._lows = _compact(lows)
+        self._highs = _compact(highs)
+        self._totals = _compact(totals)
+
+    def __len__(self) -> int:
+        """Return the number of missing frames."""
+        return self._totals[-1] if self._totals else 0
+
+    @overload
+    def __getitem__(self, index: int) -> int: ...
+    @overload
+    def __getitem__(self, index: slice) -> Sequence[int]: ...
+    def __getitem__(self, index: int | slice) -> int | Sequence[int]:
+        """The missing frame(s) at the given position(s)."""
+        if isinstance(index, slice):
+            if index == slice(None):
+                return self  # read-only, so it is its own copy
+            return [self[i] for i in range(*index.indices(len(self)))]
+        position = range(len(self))[index]  # negative and out of range
+        gap = bisect.bisect_right(self._totals, position)
+        return self._highs[gap] - (self._totals[gap] - position)
+
+    def __iter__(self) -> Iterator[int]:
+        """Iterate over the missing frames."""
+        return itertools.chain.from_iterable(
+            map(range, self._lows, self._highs)
+        )
+
+    def __reduce__(self) -> tuple[type[_Gaps], tuple[Sequence[int]]]:
+        """Pickle only the source frames."""
+        return type(self), (self.source,)
+
+    def materialize(self) -> FrameStore:
+        """The missing frames as an ordinary frame store."""
+        frames = self.source[:0]  # the same kind, so everything fits
+        assert isinstance(frames, MutableSequence)
+        frames.extend(self)
+        return frames
+
+
+def _gap_text(frames: Sequence[int], pad: int) -> str:
+    """
+    The frames missing from the sorted frames, as a frame sequence string.
+
+    Works from the ends of each gap instead of creating every missing frame,
+    of which there can be billions (eg when the "frames" are timestamps). The
+    runs are split by the same rules as in FrameSequence.calculate().
+    """
+    spec = f"0{pad}d"
+    parts: list[str] = []
+
+    # The current run: its ends, step and number of frames.
+    first, last, step, length = 0, 0, 0, 0
+    for before, after in itertools.pairwise(frames):
+        frame = before + 1
+        while frame < after:
+            gap = frame - last
+            if length > 1 and gap == step == 1:
+                # Consecutive: the rest of the gap belongs to the run.
+                length += after - frame
+                last = after - 1
+                break
+            if not length:
+                first, length = frame, 1
+            elif length == 1:
+                step, length = gap, 2
+            elif gap == step:
+                length += 1
+            elif length == 2:  # noqa: PLR2004 - the pair is given up
+                parts.append(_run_text(first, first, 1, 1, spec))
+                first, step = last, gap
+            else:
+                parts.append(_run_text(first, last, length, step, spec))
+                first, length = frame, 1
+            last = frame
+            frame += 1
+    if length:
+        parts.append(_run_text(first, last, length, step, spec))
+    return ",".join(parts)
 
 
 def _is_correctly_padded(value: str, pad: int) -> bool:
@@ -392,7 +507,8 @@ class FrameSequence(MutableSet[str], regex.SeqparseRegexMixin):
 
         # Sorted, unique frames, plus frames added since the last _sync()
         # (unsorted, possibly duplicated or already present).
-        self._frames: FrameStore = array.array("q")
+        # _frames is read-only (a _Gaps) after invert(): see _writable().
+        self._frames: Sequence[int] = array.array("q")
         self._pending: FrameStore = array.array("q")
         # Whether _pending is strictly increasing.
         self._ordered = True
@@ -561,7 +677,7 @@ class FrameSequence(MutableSet[str], regex.SeqparseRegexMixin):
         frames = self._frames
         idx = bisect.bisect_left(frames, number)
         if idx < len(frames) and frames[idx] == number:
-            del frames[idx]
+            del self._writable()[idx]
 
     def update(self, value: Iterable[Any]) -> None:
         """Defining value update logic (per standard set)."""
@@ -684,6 +800,12 @@ class FrameSequence(MutableSet[str], regex.SeqparseRegexMixin):
         if not num_frames:
             return
 
+        if isinstance(frames, _Gaps):
+            self._is_padded = frames[0] < 10 ** (self._pad - 1)
+            self._output = _gap_text(frames.source, self._pad)
+            self._dirty = False
+            return
+
         spec = f"0{self._pad}d"
         parts: list[str] = []
 
@@ -733,56 +855,29 @@ class FrameSequence(MutableSet[str], regex.SeqparseRegexMixin):
         """
         self._sync()
         inverted = FrameSequence(pad=self._pad)
+        frames = self._frames
+        if not frames:
+            return inverted
+        count = frames[-1] - frames[0] + 1 - len(frames)
+        if count > _LAZY_MIN + _LAZY_RATIO * len(frames):
+            # A copy, so later changes to this sequence don't show in it.
+            inverted._frames = _Gaps(frames[:])
+            return inverted
         # Gaps between consecutive sorted frames are already sorted and
         # unique, so they go straight into the store (same kind as ours, so
         # anything that fits ours fits it).
-        missing = self._frames[:0]
-        for low, high in itertools.pairwise(self._frames):
+        missing = frames[:0]
+        assert isinstance(missing, MutableSequence)
+        for low, high in itertools.pairwise(frames):
             if high - low > 1:
                 missing.extend(range(low + 1, high))
         inverted._frames = missing
         return inverted
 
     def _missing_text(self) -> str:
-        """
-        The missing frames as text: the same as str() of invert()'s frames.
-
-        Works from the ends of each gap instead of creating every missing
-        frame, of which there can be billions (eg when the "frames" are
-        timestamps). The runs are split by the same rules as in calculate().
-        """
+        """The missing frames as text: the same as str(self.invert())."""
         self._sync()
-        spec = f"0{self._pad}d"
-        parts: list[str] = []
-
-        # The current run: its ends, step and number of frames.
-        first, last, step, length = 0, 0, 0, 0
-        for before, after in itertools.pairwise(self._frames):
-            frame = before + 1
-            while frame < after:
-                gap = frame - last
-                if length > 1 and gap == step == 1:
-                    # Consecutive: the rest of the gap belongs to the run.
-                    length += after - frame
-                    last = after - 1
-                    break
-                if not length:
-                    first, length = frame, 1
-                elif length == 1:
-                    step, length = gap, 2
-                elif gap == step:
-                    length += 1
-                elif length == 2:  # noqa: PLR2004 - the pair is given up
-                    parts.append(_run_text(first, first, 1, 1, spec))
-                    first, step = last, gap
-                else:
-                    parts.append(_run_text(first, last, length, step, spec))
-                    first, length = frame, 1
-                last = frame
-                frame += 1
-        if length:
-            parts.append(_run_text(first, last, length, step, spec))
-        return ",".join(parts)
+        return _gap_text(self._frames, self._pad)
 
     def _render_frame(self, number: int) -> str:
         """What iterating the sequence gives for a frame number."""
@@ -910,12 +1005,20 @@ class FrameSequence(MutableSet[str], regex.SeqparseRegexMixin):
             pending.extend(numbers)
         self._dirty = True
 
+    def _writable(self) -> FrameStore:
+        """The frame store, made changeable first if it is read-only."""
+        frames = self._frames
+        if isinstance(frames, _Gaps):
+            frames = self._frames = frames.materialize()
+        assert isinstance(frames, MutableSequence)
+        return frames
+
     def _sync(self) -> None:
         """Merge pending frames into the sorted, unique frame store."""
         pending = self._pending
         if not pending:
             return
-        frames = self._frames
+        frames = self._writable()
         ordered = self._ordered
         self._pending = array.array("q")
         self._ordered = True
@@ -1508,7 +1611,8 @@ class FileSequence(FrameSequence):
             FileSequence containing the missing files (if any).
         """
         frames = super().invert()
-        inverted = FileSequence(frames=frames, ext=self._ext, pad=frames.pad)
+        inverted = FileSequence(ext=self._ext, pad=frames.pad)
+        inverted._frames = frames._frames  # not add(), which creates them all
         inverted.path = self._path
         inverted.name = self._name
         return inverted
