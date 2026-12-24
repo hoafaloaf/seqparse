@@ -442,6 +442,38 @@ class TestLazyInvert(unittest.TestCase):
         self.assertEqual(list(store), [2, 3, 6, 7, 8])
         self.assertNotIsInstance(store, sequences._Gaps)
 
+    def test_more_than_len_can_count(self):
+        """Only len() fails past sys.maxsize missing frames."""
+        inverted = sequences.FrameSequence([1, 2**70]).invert()
+        self.assertTrue(inverted)
+        self.assertEqual(str(inverted), f"2-{2**70 - 1}")
+        self.assertIn(5, inverted)
+        self.assertNotIn(1, inverted)
+        self.assertEqual(next(reversed(inverted)), str(2**70 - 1))
+        self.assertRaises(OverflowError, len, inverted)
+
+    def test_huge_without_walking_the_frames(self):
+        """These would take hours if every missing frame were visited."""
+        fseq = sequences.FileSequence("a", [1, 10**10], ext="exr")
+        inverted = fseq.invert()
+        self.assertEqual(str(inverted.invert()), "")
+        self.assertEqual(inverted._missing_text(), "")
+        self.assertIn("'2-9999999999'", repr(inverted))
+        self.assertEqual(next(reversed(inverted)), "a.9999999999.exr")
+        inverted.cache_stat(5, os.stat(__file__))
+        inverted.calculate(force=True)
+        self.assertEqual(inverted.size, os.stat(__file__).st_size)
+
+    def test_inverting_twice(self):
+        """The result is the frames between the first and last gap."""
+        source = sequences.FrameSequence([1, 2, 5, 6, 7, 11, 12])
+        twice = source.invert().invert()
+        self.assertEqual([int(x) for x in twice], [5, 6, 7])
+        self.assertEqual(source.invert()._missing_text(), "5-7")
+        self.assertEqual(
+            list(reversed(source.invert())), ["10", "9", "8", "4", "3"]
+        )
+
     def test_source_changes_do_not_show(self):
         """The result is a snapshot."""
         source = sequences.FrameSequence([1, 3])

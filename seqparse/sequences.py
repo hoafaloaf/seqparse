@@ -126,8 +126,23 @@ class _Gaps(Sequence[int]):
         self._totals = _compact(totals)
 
     def __len__(self) -> int:
-        """Return the number of missing frames."""
+        """Return the number of missing frames (up to sys.maxsize)."""
+        return self._count()
+
+    def __bool__(self) -> bool:
+        """Whether any frame is missing, however many."""
+        return bool(self._totals)
+
+    def _count(self) -> int:
+        """The number of missing frames, which len() may not be able to."""
         return self._totals[-1] if self._totals else 0
+
+    def __contains__(self, number: object) -> bool:
+        """Whether the frame number is missing."""
+        if not isinstance(number, int):
+            return False
+        gap = bisect.bisect_right(self._lows, number) - 1
+        return gap >= 0 and number < self._highs[gap]
 
     @overload
     def __getitem__(self, index: int) -> int: ...
@@ -138,8 +153,8 @@ class _Gaps(Sequence[int]):
         if isinstance(index, slice):
             if index == slice(None):
                 return self  # read-only, so it is its own copy
-            return [self[i] for i in range(*index.indices(len(self)))]
-        position = range(len(self))[index]  # negative and out of range
+            return [self[i] for i in range(*index.indices(self._count()))]
+        position = range(self._count())[index]  # negative and out of range
         gap = bisect.bisect_right(self._totals, position)
         return self._highs[gap] - (self._totals[gap] - position)
 
@@ -148,6 +163,19 @@ class _Gaps(Sequence[int]):
         return itertools.chain.from_iterable(
             map(range, self._lows, self._highs)
         )
+
+    def __reversed__(self) -> Iterator[int]:
+        """Iterate over the missing frames, last first."""
+        ranges = map(range, reversed(self._lows), reversed(self._highs))
+        return itertools.chain.from_iterable(map(reversed, ranges))
+
+    def present(self) -> FrameStore:
+        """The frames between the gaps: what is missing from the missing."""
+        start = bisect.bisect_left(self.source, self._lows[0])
+        stop = bisect.bisect_left(self.source, self._highs[-1])
+        frames = self.source[start:stop]
+        assert isinstance(frames, MutableSequence)
+        return frames
 
     def __reduce__(self) -> tuple[type[_Gaps], tuple[Sequence[int]]]:
         """Pickle only the source frames."""
@@ -398,10 +426,12 @@ class FrameChunk:
         if last is None:
             last = self._last
 
-        missing = set(range(first, last + 1))
-        missing.difference_update(range(self._first, self._last + 1, self.step))
+        present = range(self._first, self._last + 1, self.step)
+        missing = itertools.filterfalse(
+            present.__contains__, range(first, last + 1)
+        )
         inverted = FrameSequence(pad=self._pad)
-        inverted._frames = _compact(sorted(missing))
+        inverted._frames = _compact(list(missing))
         return inverted
 
     def set_frames(
@@ -573,6 +603,11 @@ class FrameSequence(MutableSet[str], regex.SeqparseRegexMixin):
         for frame in self._frames[:]:
             yield format(frame, spec)
 
+    def __bool__(self) -> bool:
+        """Whether there are any frames (even more than len() can count)."""
+        self._sync()
+        return bool(self._frames)
+
     def __len__(self) -> int:
         """Defining item length logic (per standard set)."""
         self._sync()
@@ -581,13 +616,23 @@ class FrameSequence(MutableSet[str], regex.SeqparseRegexMixin):
     def __repr__(self) -> str:  # pragma: no cover
         """Pretty representation of the instance."""
         return (
-            f"{type(self).__name__}(pad={self._pad:d}, "
-            f"frames=set({self._sorted_frames()!r}))"
+            f"{type(self).__name__}(pad={self._pad:d}, {self._repr_frames()})"
         )
 
     def __reversed__(self) -> Iterator[str]:
         """Allow reversed iteration via reversed()."""
+        self._sync()
+        frames = self._frames
+        if isinstance(frames, _Gaps):
+            return map(self._render_frame, reversed(frames))
         return reversed(list(self))
+
+    def _repr_frames(self) -> str:
+        """The frames part of repr(): as text if listing them is too much."""
+        self._sync()
+        if isinstance(self._frames, _Gaps):
+            return f"frames={_gap_text(self._frames.source, self._pad)!r}"
+        return f"frames=set({self._sorted_frames()!r})"
 
     def __str__(self) -> str:
         """String reprentation of the frame sequence."""
@@ -673,11 +718,10 @@ class FrameSequence(MutableSet[str], regex.SeqparseRegexMixin):
         if number is None:
             return  # not a frame number (eg 1.5), so not in the sequence
 
-        self._sync()
-        frames = self._frames
-        idx = bisect.bisect_left(frames, number)
-        if idx < len(frames) and frames[idx] == number:
-            del self._writable()[idx]
+        if not self._has(number):
+            return
+        frames = self._writable()
+        del frames[bisect.bisect_left(frames, number)]
 
     def update(self, value: Iterable[Any]) -> None:
         """Defining value update logic (per standard set)."""
@@ -796,8 +840,7 @@ class FrameSequence(MutableSet[str], regex.SeqparseRegexMixin):
         self._is_padded = False
         self._output = ""
         frames = self._frames
-        num_frames = len(frames)
-        if not num_frames:
+        if not frames:
             return
 
         if isinstance(frames, _Gaps):
@@ -806,6 +849,7 @@ class FrameSequence(MutableSet[str], regex.SeqparseRegexMixin):
             self._dirty = False
             return
 
+        num_frames = len(frames)
         spec = f"0{self._pad}d"
         parts: list[str] = []
 
@@ -858,6 +902,9 @@ class FrameSequence(MutableSet[str], regex.SeqparseRegexMixin):
         frames = self._frames
         if not frames:
             return inverted
+        if isinstance(frames, _Gaps):
+            inverted._frames = frames.present()
+            return inverted
         count = frames[-1] - frames[0] + 1 - len(frames)
         if count > _LAZY_MIN + _LAZY_RATIO * len(frames):
             # A copy, so later changes to this sequence don't show in it.
@@ -877,6 +924,8 @@ class FrameSequence(MutableSet[str], regex.SeqparseRegexMixin):
     def _missing_text(self) -> str:
         """The missing frames as text: the same as str(self.invert())."""
         self._sync()
+        if isinstance(self._frames, _Gaps):
+            return str(FrameSequence.invert(self))
         return _gap_text(self._frames, self._pad)
 
     def _render_frame(self, number: int) -> str:
@@ -963,6 +1012,8 @@ class FrameSequence(MutableSet[str], regex.SeqparseRegexMixin):
         """Whether the frame number is in the sequence."""
         self._sync()
         frames = self._frames
+        if type(frames) is _Gaps:  # isinstance() on an ABC is slow
+            return number in frames
         idx = bisect.bisect_left(frames, number)
         return idx < len(frames) and frames[idx] == number
 
@@ -1314,7 +1365,7 @@ class FileSequence(FrameSequence):
         return (
             f"{type(self).__name__}(full_name={self._full!r}, "
             f"ext={self._ext!r}, pad={self._pad}, "
-            f"frames=set({self._sorted_frames()!r}))"
+            f"{self._repr_frames()})"
         )
 
     def __str__(self) -> str:
@@ -1714,7 +1765,11 @@ class FileSequence(FrameSequence):
         size = 0
         counted = False
         self._sync()
-        for frame in self._frames:
+        # Only a few frames have stats, but billions may be missing ones.
+        numbers: Iterable[int] = self._frames
+        if isinstance(numbers, _Gaps):
+            numbers = filter(numbers.__contains__, stats)
+        for frame in numbers:
             stat = stats.get(frame)
             if stat is None:
                 continue

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
-import contextlib
+import errno
 import os
 import sys
 from typing import cast, TextIO
@@ -21,6 +21,11 @@ from seqparse import seqparse as seqparse_module
 from seqparse import sequences, transfer
 
 __all__ = ("main", "parse_args", "run_cp", "run_mv")
+
+# What writing to a pipe with no reader fails with (Windows may say EINVAL).
+_CLOSED_PIPE = {errno.EPIPE}
+if sys.platform == "win32":  # pragma: no cover
+    _CLOSED_PIPE.add(errno.EINVAL)
 
 # A long sequence with a common problem would print thousands of lines.
 _MAX_PROBLEMS = 10
@@ -38,24 +43,52 @@ def run_mv() -> None:  # pragma: no cover
 
 def _run(copy: bool) -> None:  # pragma: no cover (tested in a subprocess)
     """Run a command and exit with its status."""
-    status = main(parse_args(sys.argv[1:], copy=copy), copy=copy)
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.flush()
-        except BrokenPipeError:
-            # Point it elsewhere, so the flush at exit does not fail too.
-            os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+    try:
+        status = main(parse_args(sys.argv[1:], copy=copy), copy=copy)
+    finally:  # also after --help, which exits from parse_args()
+        for stream in (sys.stdout, sys.stderr):
+            _flush(stream)
     sys.exit(status)
 
 
-def _show(text: str, stream: TextIO) -> None:
-    """
-    Print a line, unless the reader (eg "head") has gone.
+def _closed_pipe(error: OSError) -> bool:
+    """Whether the error means the reader (eg "head") has gone."""
+    return isinstance(error, BrokenPipeError) or error.errno in _CLOSED_PIPE
 
-    Losing the output must not stop a transfer, or change its exit status.
+
+def _flush(stream: TextIO | None) -> None:  # pragma: no cover (as _run)
+    """Flush a stream, which may be closed (None) or have no reader."""
+    if stream is None:
+        return
+    try:
+        stream.flush()
+    except OSError as error:
+        if not _closed_pipe(error):
+            raise
+        # Point it elsewhere, so the flush at exit does not fail too.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+
+
+def _show(text: str, stream: TextIO | None) -> None:
     """
-    with contextlib.suppress(BrokenPipeError):
-        print(text, file=stream)
+    Print a line, if it can be printed.
+
+    Losing output must not stop a transfer, or change its exit status: the
+    stream may be closed or have no reader, and a file name may have
+    characters that it cannot encode (those are escaped).
+    """
+    if stream is None:
+        return
+    try:
+        try:
+            print(text, file=stream)
+        except UnicodeEncodeError:
+            encoding = stream.encoding or "ascii"
+            escaped = text.encode(encoding, "backslashreplace")
+            print(escaped.decode(encoding), file=stream)
+    except OSError as error:
+        if not _closed_pipe(error):
+            raise
 
 
 def parse_args(args: Sequence[str], copy: bool) -> argparse.Namespace:
@@ -199,7 +232,7 @@ def main(
     Returns:
         The exit status: 0 for success, 1 for a problem or a failure.
     """
-    out = sys.stdout if out is None else out
+    out = cast(TextIO, sys.stdout) if out is None else out
     err = cast(TextIO, sys.stderr) if err is None else err
     prog = "seqcp" if copy else "seqmv"
 

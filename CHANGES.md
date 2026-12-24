@@ -47,10 +47,11 @@ Performance:
   results).
 * Scanned files are added one directory at a time, which makes `seqls` up to
   30% faster on large trees.
-* `seqls --missing` and `--json`, `Seqparse.output(missing=True)` and the
-  `invert()` method of sequences no longer create every missing frame, which
-  took gigabytes when frame numbers are far apart (eg timestamps). They are
-  only created if the result is changed or copied.
+* `seqls --missing` and `--json`, `Seqparse.output(missing=True)` and
+  `invert()` of frame and file sequences no longer create every missing frame,
+  which took gigabytes when frame numbers are far apart (eg timestamps). They
+  are only created if the result is changed, cloned or used with set
+  operators. `FrameChunk.invert()` still creates them.
 * `seqls` no longer reads disk stats it does not show: of the existing files
   with `-m -l`, and of singletons with `-S -l` or `--empty`.
 * `clear()` on a sequence takes linear rather than quadratic time (10 seconds

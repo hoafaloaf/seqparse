@@ -319,23 +319,77 @@ class TestClosedOutput(_CommandTestCase):
         err = _ClosedPipe()
         self.assertEqual(seqtransfer.main(args, copy=False, err=err), 1)
 
+    def test_unencodable_name(self):
+        """A name the stream cannot encode is escaped, not fatal."""
+        _touch(self.src, "caf\u00e9", range(1, 3))
+        args = seqtransfer.parse_args(
+            ["-v", self.sequence("0001-0002", "caf\u00e9"), self.dst],
+            copy=False,
+        )
+        raw = io.BytesIO()
+        out = io.TextIOWrapper(raw, encoding="ascii")
+        self.assertEqual(seqtransfer.main(args, copy=False, out=out), 0)
+        out.flush()
+        self.assertIn(b"caf\\xe9.0001.exr", raw.getvalue())
+        self.assertEqual(len(self.names(self.dst)), 2)
+
+    def test_other_errors_are_raised(self):
+        """Only a missing reader is ignored."""
+        stream = mock.Mock()
+        stream.write.side_effect = OSError(errno.ENOSPC, "disk full")
+        self.assertRaises(OSError, seqtransfer._show, "text", stream)
+        stream.write.side_effect = OSError(errno.EPIPE, "gone")
+        seqtransfer._show("text", stream)
+        seqtransfer._show("text", None)
+
+    def run_process(self, argv, **kwargs):
+        """Run seqmv in a new interpreter."""
+        root = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+        code = "from seqparse.cli import seqtransfer; seqtransfer.run_mv()"
+        return subprocess.run(
+            [sys.executable, "-c", code, *argv],
+            cwd=os.path.abspath(root),
+            check=False,
+            **kwargs,
+        )
+
+    @unittest.skipUnless(os.name == "posix", "closes file descriptors")
+    def test_closed_streams(self):
+        """With no stdout or stderr at all (>&-), the move still succeeds."""
+        _touch(self.src, "plate", range(1, 3))
+        done = self.run_process(
+            ["-v", self.sequence("0001-0002"), self.dst],
+            preexec_fn=lambda: (os.close(1), os.close(2)),
+        )
+        self.assertEqual(done.returncode, 0)
+        self.assertEqual(len(self.names(self.dst)), 2)
+
+    @unittest.skipUnless(os.name == "posix", "needs POSIX pipe errors")
+    def test_help_into_closed_pipe(self):
+        """--help exits from parse_args(), and is quiet too."""
+        read_end, write_end = os.pipe()
+        os.close(read_end)
+        try:
+            done = self.run_process(
+                ["--help"], stdout=write_end, stderr=subprocess.PIPE
+            )
+        finally:
+            os.close(write_end)
+        self.assertEqual((done.returncode, done.stderr), (0, b""))
+
     @unittest.skipUnless(os.name == "posix", "needs POSIX pipe errors")
     def test_real_pipe(self):
         """No traceback, whether the write or the final flush fails."""
-        root = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
-        code = "from seqparse.cli import seqtransfer; seqtransfer.run_mv()"
         for count in (2, 500):  # fits in the output buffer, or does not
             _touch(self.src, "plate", range(1, count + 1))
             source = self.sequence(f"0001-{count:04d}")
             read_end, write_end = os.pipe()
             os.close(read_end)
             try:
-                done = subprocess.run(
-                    [sys.executable, "-c", code, "-vf", source, self.dst],
-                    cwd=os.path.abspath(root),
+                done = self.run_process(
+                    ["-vf", source, self.dst],
                     stdout=write_end,
                     stderr=subprocess.PIPE,
-                    check=False,
                 )
             finally:
                 os.close(write_end)
