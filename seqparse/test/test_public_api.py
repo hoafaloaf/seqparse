@@ -27,8 +27,8 @@ PUBLIC_MODULES = (
 # Public-looking names that are deliberately not part of the API.
 INTERNAL = {
     "seqparse": {"restore_slots"},
-    "seqparse.seqparse": {"PathLike"},
-    "seqparse.sequences": {"FrameStore", "Frames"},
+    "seqparse.seqparse": {"PathLike", "skip_singleton_stats"},
+    "seqparse.sequences": {"Frames", "missing_frames", "sequence_string"},
 }
 
 

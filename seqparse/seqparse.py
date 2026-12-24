@@ -647,3 +647,12 @@ class Seqparse(regex.SeqparseRegexMixin):
             return None
 
         return str(seq)
+
+
+def skip_singleton_stats(parser: Seqparse) -> None:
+    """
+    Read no disk stats for singletons (for seqls, which may not show them).
+
+    Not part of the public API.
+    """
+    parser._stat_singletons = False

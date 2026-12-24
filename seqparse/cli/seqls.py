@@ -129,7 +129,8 @@ def _load(
     parser.scan_options.update(
         {"all": args.all, "stat": long_format or args.empty}
     )
-    parser._stat_singletons = not args.seqs_only
+    if args.seqs_only:
+        seqparse_module.skip_singleton_stats(parser)
 
     for search_path in sorted(p for p in args.search_path if p != "-"):
         try:
@@ -172,9 +173,10 @@ def _missing_lines(
     prefix = "----  ----  " if long_format else ""
     lines: list[str] = []
     for item in items:
-        missing = item._missing_text()
+        missing = sequences.missing_frames(item)
         if missing:
-            lines.append(f"{prefix}{item._get_sequence_output(missing)}")
+            line = sequences.sequence_string(item, missing)
+            lines.append(f"{prefix}{line}")
     return lines
 
 
@@ -262,7 +264,7 @@ def json_output(
                 )
             continue
 
-        missing = item._missing_text()
+        missing = sequences.missing_frames(item)
         if only_missing and not missing:
             continue
 

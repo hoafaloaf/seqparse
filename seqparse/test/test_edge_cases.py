@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 
 import seqparse
-from seqparse import files, sequences
+from seqparse import _store, files, sequences
 from seqparse.cli import seqls
 
 BIG = 2**70  # too big for the compact 64-bit frame store
@@ -391,8 +391,8 @@ class TestLazyInvert(unittest.TestCase):
 
     def setUp(self):
         """Use the lazy store however few frames are missing."""
-        for name in ("_LAZY_MIN", "_LAZY_RATIO"):
-            patcher = mock.patch.object(sequences, name, 0)
+        for name in ("LAZY_MIN", "LAZY_RATIO"):
+            patcher = mock.patch.object(_store, name, 0)
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -429,7 +429,7 @@ class TestLazyInvert(unittest.TestCase):
     def test_store_indexing(self):
         """The lazy store indexes and slices like the list it stands for."""
         store = self.pair()[0]._frames
-        self.assertIsInstance(store, sequences._Gaps)
+        self.assertIsInstance(store, _store.Gaps)
         expected = [2, 3, 6, 7, 8]
         self.assertEqual([store[i] for i in range(-5, 5)], expected * 2)
         self.assertEqual(store[1:4], expected[1:4])
@@ -437,10 +437,10 @@ class TestLazyInvert(unittest.TestCase):
 
     def test_few_missing_frames_are_created(self):
         """Not worth indexing the gaps."""
-        with mock.patch.object(sequences, "_LAZY_MIN", 100):
+        with mock.patch.object(_store, "LAZY_MIN", 100):
             store = self.pair()[0]._frames
         self.assertEqual(list(store), [2, 3, 6, 7, 8])
-        self.assertNotIsInstance(store, sequences._Gaps)
+        self.assertNotIsInstance(store, _store.Gaps)
 
     def test_more_than_len_can_count(self):
         """Only len() fails past sys.maxsize missing frames."""
