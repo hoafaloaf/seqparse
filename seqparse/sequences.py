@@ -7,7 +7,6 @@ import bisect
 from collections.abc import (
     Iterable,
     Iterator,
-    MutableSequence,
     MutableSet,
     Sequence,
 )
