@@ -25,10 +25,11 @@ jobs:
           python-version: "3.15"
           cache: pip
           cache-dependency-path: pyproject.toml
-      - run: python -m pip install ruff==0.17.6 mypy==2.4.1 -e .
+      - run: python -m pip install ruff==0.17.6 mypy==2.4.1 pyright==1.1.414 -e .
       - run: ruff check seqparse benchmarks
       - run: ruff format --check seqparse benchmarks
       - run: mypy
+      - run: pyright
 
   test:
     strategy:
