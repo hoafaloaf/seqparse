@@ -277,14 +277,6 @@ class Seqparse(regex.SeqparseRegexMixin):
             seq_name, frames, ext_name = match.groups()
             seq_name = seq_name or ""
 
-            loc = self.locations[dir_name]
-            sequence = loc["seqs"][seq_name]
-
-            # Set the name and path properties at initialization.
-            if not sequence:
-                sequence.name = seq_name
-                sequence.path = dir_name
-
             # We'll assume that a frame sequence is properly formed -- and use
             # the length of the first frame as the padding. The FrameSequence
             # to which we're adding the frames will do the actual validation.
@@ -294,21 +286,14 @@ class Seqparse(regex.SeqparseRegexMixin):
                 first_chunk = frames.lstrip(",").split(",")[0]
                 pad = len(first_chunk.partition("-")[0])
 
-            ext = sequence[ext_name]
-            ext[pad].add(frames)
+            file_seq = self._sequence(dir_name, seq_name, ext_name, pad)
+            file_seq.add(frames)
 
             if info is not None:
-                ext[pad].cache_stat(int(frames), info)
+                file_seq.cache_stat(int(frames), info)
 
         else:
-            loc = self.locations[dir_name]
-
-            singletons = loc["files"]
-
-            # Set the path properties at initialization.
-            if not singletons:
-                singletons.path = dir_name
-
+            singletons = self._singletons(dir_name)
             singletons.add(base_name)
             if info is not None:
                 singletons.cache_stat(base_name, info)
@@ -496,26 +481,36 @@ class Seqparse(regex.SeqparseRegexMixin):
             names (dict): Disk stats (or None) of the singletons, indexed by
                 file name.
         """
-        loc = self.locations[dir_name]
         for (seq_name, ext, pad), (numbers, stats) in found.items():
-            sequence = loc["seqs"][seq_name]
-            if not sequence:
-                sequence.name = seq_name
-                sequence.path = dir_name
-            file_seq = sequence[ext][pad]
+            file_seq = self._sequence(dir_name, seq_name, ext, pad)
             file_seq.add(numbers)
             for number, info in stats.items():
                 file_seq.cache_stat(number, info)
 
         if not names:
             return
-        singletons = loc["files"]
-        if not singletons:
-            singletons.path = dir_name
+        singletons = self._singletons(dir_name)
         singletons.update(names)
         for name, name_info in names.items():
             if name_info is not None:
                 singletons.cache_stat(name, name_info)
+
+    def _sequence(
+        self, dir_name: str, seq_name: str, ext: str, pad: int
+    ) -> sequences_module.FileSequence:
+        """The file sequence to add frames to, created if need be."""
+        sequence = self.locations[dir_name]["seqs"][seq_name]
+        if not sequence:
+            sequence.name = seq_name
+            sequence.path = dir_name
+        return sequence[ext][pad]
+
+    def _singletons(self, dir_name: str) -> containers.SingletonContainer:
+        """The singletons of a directory, to add files to."""
+        singletons = self.locations[dir_name]["files"]
+        if not singletons:
+            singletons.path = dir_name
+        return singletons
 
     @overload
     def _get_data(
