@@ -688,11 +688,7 @@ class FrameSequence(MutableSet[str], regex.SeqparseRegexMixin):
         # This will be used by the parent FileExtension instance during the
         # zero-pad consolidation stage of the output process.
         self._is_padded = frames[0] < 10 ** (self._pad - 1)
-        self._output = (
-            _render.gap_text(frames.source, self._pad)
-            if isinstance(frames, _store.Gaps)
-            else _render.frames_text(frames, self._pad)
-        )
+        self._output = _render.store_text(frames, self._pad)
         self._dirty = False
 
     def invert(self) -> FrameSequence:
@@ -704,34 +700,13 @@ class FrameSequence(MutableSet[str], regex.SeqparseRegexMixin):
         """
         self._sync()
         inverted = FrameSequence(pad=self._pad)
-        frames = self._frames
-        if not frames:
-            return inverted
-        if isinstance(frames, _store.Gaps):
-            inverted._frames = frames.present()
-            return inverted
-        count = frames[-1] - frames[0] + 1 - len(frames)
-        if count > _store.LAZY_MIN + _store.LAZY_RATIO * len(frames):
-            # A copy, so later changes to this sequence don't show in it.
-            inverted._frames = _store.Gaps(frames[:])
-            return inverted
-        # Gaps between consecutive sorted frames are already sorted and
-        # unique, so they go straight into the store (same kind as ours, so
-        # anything that fits ours fits it).
-        missing = frames[:0]
-        assert isinstance(missing, MutableSequence)
-        for low, high in itertools.pairwise(frames):
-            if high - low > 1:
-                missing.extend(range(low + 1, high))
-        inverted._frames = missing
+        inverted._frames = _store.missing(self._frames)
         return inverted
 
     def _missing_text(self) -> str:
         """The missing frames as text: the same as str(self.invert())."""
         self._sync()
-        if isinstance(self._frames, _store.Gaps):
-            return str(FrameSequence.invert(self))
-        return _render.gap_text(self._frames, self._pad)
+        return _render.missing_text(self._frames, self._pad)
 
     def _render_frame(self, number: int) -> str:
         """What iterating the sequence gives for a frame number."""
@@ -863,10 +838,7 @@ class FrameSequence(MutableSet[str], regex.SeqparseRegexMixin):
 
     def _writable(self) -> _store.FrameStore:
         """The frame store, made changeable first if it is read-only."""
-        frames = self._frames
-        if isinstance(frames, _store.Gaps):
-            frames = self._frames = frames.materialize()
-        assert isinstance(frames, MutableSequence)
+        frames = self._frames = _store.writable(self._frames)
         return frames
 
     def _sync(self) -> None:
@@ -1571,10 +1543,7 @@ class FileSequence(FrameSequence):
         counted = False
         self._sync()
         # Only a few frames have stats, but billions may be missing ones.
-        numbers: Iterable[int] = self._frames
-        if isinstance(numbers, _store.Gaps):
-            numbers = filter(numbers.__contains__, stats)
-        for frame in numbers:
+        for frame in _store.candidates(self._frames, stats):
             stat = stats.get(frame)
             if stat is None:
                 continue

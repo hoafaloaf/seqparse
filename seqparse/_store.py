@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import array
 import bisect
-from collections.abc import Iterator, MutableSequence, Sequence
+from collections.abc import (
+    Collection,
+    Iterable,
+    Iterator,
+    MutableSequence,
+    Sequence,
+)
 import itertools
 from typing import overload, TypeAlias
 
@@ -25,6 +31,48 @@ def compact(values: list[int]) -> FrameStore:
         return array.array("q", values)
     except OverflowError:
         return values
+
+
+def missing(frames: Sequence[int]) -> Sequence[int]:
+    """
+    The frame store of the numbers missing from a frame store.
+
+    It is independent of frames, so later changes don't show in it.
+    """
+    if isinstance(frames, Gaps):
+        return frames.present()
+    if not frames:
+        return array.array("q")
+    count = frames[-1] - frames[0] + 1 - len(frames)
+    if count > LAZY_MIN + LAZY_RATIO * len(frames):
+        return Gaps(frames[:])  # a copy, which must not change
+    # Gaps between consecutive sorted frames are already sorted and unique, so
+    # they go straight into the store (the same kind as frames, so anything
+    # that fits frames fits it).
+    found = frames[:0]
+    assert isinstance(found, MutableSequence)
+    for low, high in itertools.pairwise(frames):
+        if high - low > 1:
+            found.extend(range(low + 1, high))
+    return found
+
+
+def writable(frames: Sequence[int]) -> FrameStore:
+    """The frame store itself, or a changeable copy if it is read-only."""
+    if isinstance(frames, Gaps):
+        return frames.materialize()
+    assert isinstance(frames, MutableSequence)
+    return frames
+
+
+def candidates(frames: Sequence[int], wanted: Collection[int]) -> Iterable[int]:
+    """
+    Frames to look at when only the wanted ones matter: all of them, or (if
+    there may be billions) those of wanted that are in the store.
+    """
+    if isinstance(frames, Gaps):
+        return filter(frames.__contains__, wanted)
+    return frames
 
 
 class Gaps(Sequence[int]):

@@ -6,6 +6,8 @@ from collections.abc import Sequence
 import itertools
 import operator
 
+from seqparse import _store
+
 
 def run_text(first: int, last: int, length: int, step: int, spec: str) -> str:
     """Render a run of evenly spaced frames, eg "0001-0009x2"."""
@@ -16,6 +18,21 @@ def run_text(first: int, last: int, length: int, step: int, spec: str) -> str:
         return f"{text},{format(last, spec)}"
     text = f"{text}-{format(last, spec)}"
     return f"{text}x{step}" if step > 1 else text
+
+
+def store_text(frames: Sequence[int], pad: int) -> str:
+    """The frames of a non-empty frame store as a frame sequence string."""
+    if isinstance(frames, _store.Gaps):
+        return gap_text(frames.source, pad)
+    return frames_text(frames, pad)
+
+
+def missing_text(frames: Sequence[int], pad: int) -> str:
+    """The frames missing from a frame store, without creating them."""
+    if isinstance(frames, _store.Gaps):
+        present = frames.present()  # may be empty, unlike frames_text()'s
+        return frames_text(present, pad) if present else ""
+    return gap_text(frames, pad)
 
 
 def frames_text(frames: Sequence[int], pad: int) -> str:
