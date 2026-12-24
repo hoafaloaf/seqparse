@@ -4,6 +4,8 @@ import contextlib
 import errno
 import io
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -287,3 +289,56 @@ class TestSeqcp(_CommandTestCase):
         self.assertEqual(status, 0)
         self.assertTrue(out[-1].startswith("would copy 3 files:"))
         self.assertEqual(self.names(self.dst), [])
+
+
+class _ClosedPipe(io.StringIO):
+    """A stream whose reader has gone."""
+
+    def write(self, text):
+        """Fail like a write to a closed pipe."""
+        raise BrokenPipeError
+
+
+class TestClosedOutput(_CommandTestCase):
+    """A reader that goes away (eg "head") does not stop the command."""
+
+    def test_transfer_still_happens(self):
+        """The files are listed before they are moved."""
+        _touch(self.src, "plate", range(1, 4))
+        args = seqtransfer.parse_args(
+            ["-v", self.sequence(), self.dst], copy=False
+        )
+        out = _ClosedPipe()
+        self.assertEqual(seqtransfer.main(args, copy=False, out=out), 0)
+        self.assertEqual(self.names(self.src), [])
+        self.assertEqual(len(self.names(self.dst)), 3)
+
+    def test_problem_still_fails(self):
+        """A closed error stream does not hide the exit status."""
+        args = seqtransfer.parse_args(["nothing"], copy=False)
+        err = _ClosedPipe()
+        self.assertEqual(seqtransfer.main(args, copy=False, err=err), 1)
+
+    @unittest.skipUnless(os.name == "posix", "needs POSIX pipe errors")
+    def test_real_pipe(self):
+        """No traceback, whether the write or the final flush fails."""
+        root = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+        code = "from seqparse.cli import seqtransfer; seqtransfer.run_mv()"
+        for count in (2, 500):  # fits in the output buffer, or does not
+            _touch(self.src, "plate", range(1, count + 1))
+            source = self.sequence(f"0001-{count:04d}")
+            read_end, write_end = os.pipe()
+            os.close(read_end)
+            try:
+                done = subprocess.run(
+                    [sys.executable, "-c", code, "-vf", source, self.dst],
+                    cwd=os.path.abspath(root),
+                    stdout=write_end,
+                    stderr=subprocess.PIPE,
+                    check=False,
+                )
+            finally:
+                os.close(write_end)
+            self.assertEqual((done.returncode, done.stderr), (0, b""))
+            self.assertEqual(self.names(self.src), [])
+            self.assertEqual(len(self.names(self.dst)), count)

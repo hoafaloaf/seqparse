@@ -94,6 +94,8 @@ Bug fixes:
 * *Bugfix:* `seqls` reports a path it cannot read in one line, lists the other
   paths and exits with status 1, and no longer prints a traceback when its
   output is closed early (eg `seqls | head`).
+* *Bugfix:* `seqcp` and `seqmv` no longer print a traceback when their output
+  is closed early, and still finish the copy or move.
 * *Bugfix:* Negative frame numbers are found by `in` on a `FileSequence`.
 * *Bugfix:* `1.5 in FrameSequence(...)` and `in FrameChunk(...)` are now
   `False` (1.5 was truncated to frame 1), and `float("nan")` and

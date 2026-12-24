@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+import contextlib
+import os
 import sys
 from typing import cast, TextIO
 
@@ -26,12 +28,34 @@ _MAX_PROBLEMS = 10
 
 def run_cp() -> None:  # pragma: no cover
     """Entry point of the seqcp command."""
-    sys.exit(main(parse_args(sys.argv[1:], copy=True), copy=True))
+    _run(copy=True)
 
 
 def run_mv() -> None:  # pragma: no cover
     """Entry point of the seqmv command."""
-    sys.exit(main(parse_args(sys.argv[1:], copy=False), copy=False))
+    _run(copy=False)
+
+
+def _run(copy: bool) -> None:  # pragma: no cover (tested in a subprocess)
+    """Run a command and exit with its status."""
+    status = main(parse_args(sys.argv[1:], copy=copy), copy=copy)
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except BrokenPipeError:
+            # Point it elsewhere, so the flush at exit does not fail too.
+            os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+    sys.exit(status)
+
+
+def _show(text: str, stream: TextIO) -> None:
+    """
+    Print a line, unless the reader (eg "head") has gone.
+
+    Losing the output must not stop a transfer, or change its exit status.
+    """
+    with contextlib.suppress(BrokenPipeError):
+        print(text, file=stream)
 
 
 def parse_args(args: Sequence[str], copy: bool) -> argparse.Namespace:
@@ -132,7 +156,7 @@ def _make_plan(
     prog = "seqcp" if copy else "seqmv"
     fseq = _source(args.source)
     if fseq is None:
-        print(f"{prog}: not a file sequence: {args.source}", file=err)
+        _show(f"{prog}: not a file sequence: {args.source}", err)
         return None
     plan_for = transfer.plan_copy if copy else transfer.plan_move
     try:
@@ -147,13 +171,13 @@ def _make_plan(
             parents=args.parents,
         )
     except ValueError as error:
-        print(f"{prog}: {error}", file=err)
+        _show(f"{prog}: {error}", err)
         return None
     for problem in plan.problems[:_MAX_PROBLEMS]:
-        print(f"{prog}: {problem}", file=err)
+        _show(f"{prog}: {problem}", err)
     hidden = len(plan.problems) - _MAX_PROBLEMS
     if hidden > 0:
-        print(f"{prog}: ... and {hidden} more problems", file=err)
+        _show(f"{prog}: ... and {hidden} more problems", err)
     return None if plan.problems else (fseq, plan)
 
 
@@ -184,25 +208,25 @@ def main(
         return 1
     fseq, plan = made
     if not plan.pairs:
-        print("nothing to do", file=out)
+        _show("nothing to do", out)
         return 0
 
     if args.dry_run or args.verbose:
         for src, dst in plan.pairs:
-            print(f"{src} -> {dst}", file=out)
+            _show(f"{src} -> {dst}", out)
     summary = f"{_files(len(plan.pairs))}: {fseq} -> {plan.result}"
     if args.dry_run:
-        print(f"would {'copy' if copy else 'move'} {summary}", file=out)
+        _show(f"would {'copy' if copy else 'move'} {summary}", out)
         return 0
 
     try:
         plan.execute()
     except transfer.TransferError as error:
-        print(f"{prog}: {error}", file=err)
+        _show(f"{prog}: {error}", err)
         if error.rolled_back:
-            print(f"{prog}: everything done so far was undone", file=err)
+            _show(f"{prog}: everything done so far was undone", err)
         for problem in error.rollback_errors:
-            print(f"{prog}: {problem}", file=err)
+            _show(f"{prog}: {problem}", err)
         return 1
-    print(f"{'copied' if copy else 'moved'} {summary}", file=out)
+    _show(f"{'copied' if copy else 'moved'} {summary}", out)
     return 0
